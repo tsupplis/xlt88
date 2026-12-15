@@ -15,6 +15,19 @@ Raw XLT86 DISK7 is 3429 bytes. The xlt88 measurement includes the five
 automatic ES prefixes. Reference inputs remain unchanged. The reports
 include instruction-family byte accounting, not just mnemonic counts.
 
+### Flag-heavy diagnostic
+
+On identical normalized TST8080 input, CP/M-86 ASM86 instruction bytes
+fell from 2566 to 2206. Seventy-three calls share one auxiliary-carry
+correction, saving 72 × 5 bytes. Normal calls still enter after the
+correction. Conditional calls qualify only when their skipped path can
+discard AC. The three application sizes above did not change.
+
+The XLT86 output with a manual stack-segment fix uses 1832 instruction
+bytes. The remaining difference is 374 bytes (20.4%). The unmodified
+XLT86 output failed the stack test. The xlt88 diagnostic ran successfully
+on both targets with all four emitters.
+
 ## Controlled before and after measurements
 
 All xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.

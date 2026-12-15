@@ -321,6 +321,46 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'xor ah' not in emitted(' sui 1\n mov d,a\n daa\n ret')
     assert 'xor ah' in emitted(' sui 1\nother: daa\n ret')
     assert 'xor ah' in emitted(' sui 1\n call leaf\n daa\n ret\nleaf: ret')
+    # Only inverted callers enter the shared correction. A skipped call
+    # with a subsequent PSW consumer still needs its own inline correction.
+    ac_calls = ''' mvi a,9
+ sui 1
+ cnz capture
+ mov a,c
+ ani 10h
+ jz failed
+ mvi a,10h
+ sui 1
+ call capture
+ mov a,c
+ ani 10h
+ jnz failed
+ mvi a,8
+ adi 0
+ call capture
+ mov a,c
+ ani 10h
+ jnz failed
+ mvi a,9
+ sui 1
+ cz capture
+ push psw
+ pop b
+ mov a,c
+ ani 10h
+ jz failed
+ mvi c,2
+ mvi e,89
+ call 5
+failed: jmp 0
+capture: push psw
+ pop b
+ ret'''
+    code = emitted(ac_calls)
+    assert code.count('call l@acall') == 2 and code.count('call $capture') == 2, code
+    assert code.count('xor ah, 10h') == 2, code
+    for boundary in ('nop', 'ret\nalias:', 'ret\n org 300h'):
+        assert 'l@acall' not in emitted(ac_calls.replace('failed: jmp 0', 'failed: ' + boundary))
     code = emitted(' inx h\n mov c,l\n dcx d\n ret')
     assert code.count('lahf') == code.count('sahf') == 1 and 'mov cl, bl' in code
     for action in ('push', 'pop'):
@@ -604,6 +644,8 @@ join: mov b,d
     for target in ('msdos', 'cpm86'):
         _, build, execute = runner(work, target)
         for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+            build('acentry', ' org 100h\n' + ac_calls + '\n end\n', flavor)
+            assert execute('acentry', timeout=4).strip() == b'Y', (target, flavor)
             build('zerogap', zero_gap, flavor)
             output = execute('zerogap', timeout=4).strip()
             assert output == b'Y', (target, flavor, output)

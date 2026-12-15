@@ -41,8 +41,8 @@ eight native combinations. Targeted sanitizer checks passed.
 | Application | Tested acceptance / remaining boundary |
 | --- | --- |
 | VTL-2 | Source and reviewed COM console/script execution agree, both targets/all emitters; ORG 0800h retained |
-| WASH15 | Twelve CP/M-86 reference scenarios. Unpatched copy, replace and 513-record transfers pass on all four emitters. DOS and directory bounds still need work |
-| DISK7 | Five ES reads inferred. CP/M-86 browsing, copy and free space match the reference, including 2 KiB startup. Broader allocation and 3.x remain open |
+| WASH15 | Twelve CP/M-86 reference scenarios. DOS with `--dos-sequential` passes 13 scenarios per emitter, including replace and a 513-record copy. Directory bounds and reduced DOS memory remain open. |
+| DISK7 | Five ES reads inferred. CP/M-86 browsing, copy and free space match the reference, including 2 KiB startup. DOS with `--dos-sequential` clears the FCB checks. BDOS 12, 27, 31, 32, 46 and one dynamic selector remain. |
 | DRI filename parser | Unchanged RMAC source passes tested scenarios, all eight combinations |
 | Forth | Explicit console-only port passes; disk/printer work remains |
 | PILOT / Tiny BASIC / Balloon | Monitor/restart/layout/FCB or hardware port blockers |
@@ -69,7 +69,7 @@ passed the tested transcript and file comparisons.
 | Counted loops and byte loads | Eligible BC and literal B/C loops use LOOP with a range check. LDAX uses LODSB for DS reads and retains explicit far reads. |
 | Redundant register transfers | Dead copies, equal registers at joins and through proved calls, direct byte loads and stores when A is dead. |
 | Optimization diagnostics | Native `--opt-report` lists decisions with reasons and estimated byte savings. Reported and ordinary output match across all eight test builds. |
-| Deferred auxiliary carry | Eligible loop exits and returns defer correction. DAA can test inverted AF directly. The target pass tracks whether AH holds the current flags. |
+| Deferred auxiliary carry | Eligible loop exits and returns defer correction. DAA can test inverted AF directly. Forward calls can share a correction before the ordinary entry. TST8080 drops from 2566 to 2206 instruction bytes on CP/M-86 ASM86. |
 | PSW transfers | Direct copies from AH, carry-only restores and shared full PSW returns preserve stack order. Mixed restore requirements and differing pop orders tested on all eight builds. |
 | Word sequences | Direct DE loads and operations between exchanges preserve live registers and flags. DAD merges carry before restoring the flag byte. |
 | Application measurements | VTL-2 1642 bytes, WASH15 1798, DISK7 3733. Reductions of 101, 153 and 223 instruction bytes from the measured starting build. |

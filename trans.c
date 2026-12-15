@@ -57,6 +57,8 @@ typedef struct translation {
 	int noncarry_dead;
 	int inverted_ac; /* Native AF is the complement of source AC. */
 	unsigned long ac_return; /* Shared repair and RET in this origin. */
+	unsigned char *ac_entries; /* Forward calls entering before a shared AC repair. */
+	size_t last_origin;
 	unsigned long service_return;
 	unsigned char return_selector;
 	size_t psw_return[4]; /* First full PSW return, indexed by preceding pair pops remaining. */
@@ -327,6 +329,24 @@ repair_ac(translation_t *ctx, int restore)
 	ctx->inverted_ac = 0;
 }
 
+/* A second entry immediately before a routine can repair AF for callers
+ * that arrive with inverted AC. Keep normal calls and jumps at the original
+ * label. Never put the repair on a fall-through, alias or aligned entry. */
+static int
+ac_call_entry(const translation_t *ctx, size_t i, long target)
+{
+	if (target <= (long)i || i < ctx->last_origin || ctx->regions_sorted ||
+	    ctx->source->bindings[target].code_alignment ||
+	    (strcmp(ctx->statement.opcode, "call") && (ctx->live_after[i] & flag_auxiliary))) return 0;
+	for (size_t j = (size_t)target; j > i; ) {
+		const statement_t *s = &ctx->source->records[--j].statement;
+		if (*s->opcode) return !strcmp(s->opcode, "ret") || !strcmp(s->opcode, "jmp") ||
+		    !strcmp(s->opcode, "pchl");
+		if (*s->label || ctx->source->bindings[j].internal) return 0;
+	}
+	return 0;
+}
+
 /* Carry the inverted representation only down a single fall-through
  * path. A taken jump may bypass repair only if its target kills AC.
  * A conditional RET can repair inside its taken arm under the dual
@@ -343,6 +363,13 @@ advance_ac(translation_t *ctx, size_t i)
 		    !strcmp(op, "lda") || !strcmp(op, "sta") || !strcmp(op, "cmc") ||
 		    !strcmp(op, "stc") || !strcmp(op, "daa") || !strcmp(op, "ret") ||
 		    byte_op(s, "push", "psw", "")) return;
+		if (*op == 'c' && flow_transfer(s) && ac_call_entry(ctx, i, b->target)) {
+			int shared = ctx->ac_entries[b->target];
+			note(ctx, "share-ac-call", 1, shared ? 5 : 0, shared ?
+			    "reuse the callee's AC repair" : "place AC repair before the normal entry");
+			ctx->ac_entries[b->target] = 1;
+			return;
+		}
 		if (*op == 'j' && strcmp(op, "jmp") && b->target >= 0 &&
 		    !(ctx->live_before[b->target] & flag_auxiliary)) {
 			note(ctx, "defer-ac", 1, 0, "taken branch discards AC");
@@ -1309,7 +1336,9 @@ native_service(translation_t *ctx, long function)
 		ctx->target->exit_program(ctx->out);
 		return;
 	}
-	result = ctx->fcb_call && ctx->target->file_call ?
+	if (ctx->fcb_call && ctx->target->sequential_call)
+		result = ctx->target->sequential_call(ctx->out, function, ctx->source_line, ctx->fcb_call);
+	else result = ctx->fcb_call && ctx->target->file_call ?
 	    ctx->target->file_call(ctx->out, function, ctx->source_line) :
 	    ctx->service(ctx->out, function, ctx->source_line);
 	if (!result && ctx->target->native_bdos) {
@@ -1513,6 +1542,13 @@ transfer(translation_t *ctx, int tail)
 static void
 call(translation_t *ctx)
 {
+	if (ctx->inverted_ac) {
+		long target = ctx->source->bindings[ctx->source_line - 1].target;
+		instruction(ctx->out, "call", operand(operand_internal_label, "acall"),
+		    value(operand_immediate, target));
+		ctx->inverted_ac = 0;
+		return;
+	}
 	transfer(ctx, 0);
 }
 
@@ -2102,9 +2138,11 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	unsigned char *redundant = calloc(program->count ? program->count : 1, 1);
 	unsigned char *visited = calloc(symbols->count ? symbols->count : 1, 1);
 	source_binding_t *bindings = calloc(program->count ? program->count : 1, sizeof(*bindings));
-	if (!bindings || !visited) { diagnose(ctx, "cannot allocate boundary bindings", ""); goto cleanup; }
+	ctx->ac_entries = calloc(program->count ? program->count : 1, 1);
+	if (!bindings || !visited || !ctx->ac_entries) { diagnose(ctx, "cannot allocate boundary bindings", ""); goto cleanup; }
 	for (i = 0; i < program->count; ++i) {
 		const statement_t *stmt = &program->records[i].statement;
+		if (!strcmp(stmt->opcode, "org")) ctx->last_origin = i;
 		bindings[i].address = bindings[i].target = -1;
 		if (flow_transfer(stmt)) {
 			bind_transfer(program, symbols, bindings, i);
@@ -2131,7 +2169,8 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		diagnose(ctx, "cannot allocate far pointer analysis", "");
 		goto cleanup;
 	}
-	if (backend->file_call && !fcb_analyze_sets(program, symbols, functions, sets, &fcbs, diagnostics)) {
+	if ((backend->file_call && !fcb_analyze_sets(program, symbols, functions, sets, &fcbs, diagnostics)) ||
+	    (backend->sequential_call && !fcb_sequential(program, symbols, functions, sets, &fcbs, diagnostics))) {
 		++ctx->errors;
 		goto cleanup;
 	}
@@ -2145,6 +2184,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	ctx->redundant = redundant;
 	emit(ctx->out, output_header, backend->name, no_operand, no_operand);
 	ctx->service = backend->bdos;
+	if (fcbs.slots) backend->prepare_sequential(ctx->out, fcbs.slots);
 	if (backend->prepare) {
 		unsigned char used[256] = {0};
 		for (i = 0; i < program->count; ++i) {
@@ -2165,6 +2205,10 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 			--ctx->consumed;
 			ctx->statement.opcode[0] = 0;
 		} else if (ctx->inverted_ac) advance_ac(ctx, i);
+		if (ctx->ac_entries[i]) {
+			emit(ctx->out, output_internal_definition, "acall", value(operand_immediate, i), no_operand);
+			repair_ac(ctx, 1);
+		}
 		if (bindings[i].code_alignment > 1) {
 			/* Sequential execution may cross target-only padding. */
 			emit(ctx->out, output_alignment, NULL, value(operand_immediate, bindings[i].code_alignment),
@@ -2178,7 +2222,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		ctx->far_read = far_reads && far_reads[i];
 		ctx->bdos_function = functions[i];
 		ctx->bdos_values = sets[i];
-		ctx->fcb_call = fcbs.calls && fcbs.calls[i];
+		ctx->fcb_call = fcbs.calls ? fcbs.calls[i] : 0;
 		ctx->grow_fcb = fcbs.grow && fcbs.grow[i];
 		if (record->problem)
 			diagnose(ctx, record->problem, "");
@@ -2198,6 +2242,7 @@ cleanup:
 	free(redundant);
 	free(visited);
 	free(far_reads);
+	free(ctx->ac_entries);
 	free(bindings);
 	return ctx->errors != 0;
 }

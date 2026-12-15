@@ -154,30 +154,45 @@ fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
 	return fcb_analyze_sets(source, symbols, functions, NULL, plan, diagnostics);
 }
 
-int
-fcb_analyze_sets(const source_program_t *source, const symbol_table_t *symbols,
-    const long *functions, const os_values_t *sets, fcb_plan_t *plan, FILE *diagnostics)
+static int
+analyze(const source_program_t *source, const symbol_table_t *symbols,
+    const long *functions, const os_values_t *sets, fcb_plan_t *plan, FILE *diagnostics, int separate)
 {
 	unsigned char *objects = NULL, *allowed = NULL;
 	size_t *regions = NULL;
 	size_t i, j, count = source->count;
 	const char *problem = "cannot allocate FCB analysis";
 	int found = 0, result = 0;
+	unsigned size_slot = 0;
 	plan->calls = calloc(count ? count : 1, 1);
 	plan->grow = calloc(count ? count : 1, 1);
 	objects = calloc(symbols->count ? symbols->count : 1, 1);
 	allowed = calloc(count ? count : 1, 1);
 	regions = calloc(count ? count : 1, sizeof(*regions));
 	if (!plan->calls || !plan->grow || !objects || !allowed || !regions) goto done;
-	result = fcb_default_plan(source, symbols, functions, plan->calls, &problem);
-	if (result) { result = result > 0; goto done; }
+	if (!separate) {
+		result = fcb_default_plan(source, symbols, functions, plan->calls, &problem);
+		if (result) { result = result > 0; goto done; }
+	}
 	/* A call must receive an exact object address through a proven-safe
 	 * straight-line path; metadata safety is checked separately below. */
 	for (i = 0; i < count; ++i) {
 		const statement_t *stmt = &source->records[i].statement;
 		size_t load;
 		const symbol_t *object;
-		if (!bdos_entry(source, symbols, i) || !fcb_function(functions[i])) continue;
+		if (!bdos_entry(source, symbols, i)) continue;
+		if (separate && functions[i] < 0 && sets) {
+			for (unsigned k = 0; k < sets[i].count; ++k)
+				if (fcb_function(sets[i].values[k])) {
+					problem = "sequential file calls require a single proven service";
+					goto done;
+				}
+		}
+		if (!fcb_function(functions[i])) continue;
+		if (separate && functions[i] >= 33 && functions[i] != 35) {
+			problem = "random calls require the standard FCB analysis";
+			goto done;
+		}
 		found = 1;
 		{
 			fcb_address_t address;
@@ -194,9 +209,25 @@ fcb_analyze_sets(const source_program_t *source, const symbol_table_t *symbols,
 		stmt = &source->records[load].statement;
 		object = binding(symbols, stmt->second);
 		if (!object || object->is_equ) goto done;
-		objects[object->id - 1] = 1;
+		if (!objects[object->id - 1]) {
+			if (separate && plan->slots == 255) {
+				problem = "too many sequential FCBs";
+				goto done;
+			}
+			objects[object->id - 1] = separate ? ++plan->slots : 1;
+		}
 		allowed[load] = 1;
-		plan->calls[i] = 1;
+		plan->calls[i] = objects[object->id - 1];
+		if (separate && functions[i] == 35) {
+			/* The query must not invalidate an open native FCB. */
+			problem = "file size requires 36 bytes for the CP/M record count";
+			if (object_size(source, symbols, object) < 36) goto done;
+			if (!size_slot) {
+				if (plan->slots == 255) { problem = "too many sequential FCBs"; goto done; }
+				size_slot = ++plan->slots;
+			}
+			plan->calls[i] = size_slot;
+		}
 	}
 	if (!found) { result = 1; goto done; }
 	/* Require a dedicated zero-initialized reservation. 33-byte CP/M FCBs
@@ -206,7 +237,7 @@ fcb_analyze_sets(const source_program_t *source, const symbol_table_t *symbols,
 		long size;
 		problem = "FCB must have dedicated DS storage of at least 33 bytes";
 		if (!storage_find(source, symbols, object, &i, &size) || size < 33) goto done;
-		plan->grow[i] = size < 36;
+		plan->grow[i] = !separate && size < 36;
 		allowed[i] = 1;
 		/* Another label at the object address is an untracked alias. */
 		for (size_t k = 0; k < symbols->count; ++k)
@@ -214,6 +245,13 @@ fcb_analyze_sets(const source_program_t *source, const symbol_table_t *symbols,
 			    symbols->items[k].source_address == object->source_address) {
 				problem = "FCB storage has an untracked label alias"; goto done;
 			}
+	}
+	/* No source bytes are repurposed in this mode. The caller reviews
+	 * the DMA bounds and use of CP/M-only fields, including indirect uses. */
+	if (separate) {
+		fputs("xlt88: separate DOS sequential FCBs: review DMA bounds, file lifetime and CP/M metadata use (RC and allocation map are not synthesized)\n", diagnostics);
+		result = 1;
+		goto done;
 	}
 	/* Audit every entry to a helper, including each caller's own count. */
 	for (i = 0; i < count; ++i) {
@@ -387,4 +425,18 @@ done:
 	if (!result) fprintf(diagnostics, "xlt88: DOS FCB analysis: %s\n", problem);
 	free(objects); free(allowed); free(regions);
 	return result;
+}
+
+int
+fcb_analyze_sets(const source_program_t *source, const symbol_table_t *symbols,
+    const long *functions, const os_values_t *sets, fcb_plan_t *plan, FILE *diagnostics)
+{
+	return analyze(source, symbols, functions, sets, plan, diagnostics, 0);
+}
+
+int
+fcb_sequential(const source_program_t *source, const symbol_table_t *symbols,
+    const long *functions, const os_values_t *sets, fcb_plan_t *plan, FILE *diagnostics)
+{
+	return analyze(source, symbols, functions, sets, plan, diagnostics, 1);
 }

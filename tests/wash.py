@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory() as directory:
                              str(source), str(work / 'doswash.asm')], capture_output=True)
     diagnostics = result.stderr.decode()
     assert result.returncode and 'FCB' in diagnostics, diagnostics
-    report.append('| msdos | blocked by FCB representation; no execution claimed | — | — |')
+    report.append('| msdos (default) | strict FCB audit rejected. See washfile.py for --dos-sequential | — | — |')
     report += ['', 'DOS diagnostic:', '```text', diagnostics.rstrip(), '```']
 
 assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in hashes.items())

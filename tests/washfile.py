@@ -86,6 +86,29 @@ with tempfile.TemporaryDirectory() as directory:
         assert snapshot() == ({'alpha.dat': payload, 'beta.dat': b'B'*128}, {'alpha.dat': payload}), name
     report += ['', '513-record copies pass on all four emitters. Reference timeouts remain separate.']
 
+    _, build, execute = runner(work, 'msdos')
+    for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+        env['EMU2_DEFAULT_DRIVE'] = 'C:'
+        build('doswash', source.read_bytes(), flavor, dialect='m80', sequential=True)
+        for name, keys, token in cases:
+            setup(name == 'copy decline')
+            output = execute('doswash', 'alpha.dat', input=keys, timeout=10)
+            assert token in output and snapshot() == baseline[name][1], (flavor, name, output)
+        for arg, keys, token in [('missing.zzz', b'X', b'Not Found'),
+                                 ('*.dat', b' X', b'BETA'), ('alpha.dat', b'VX', b'ALPHA CONTENT')]:
+            setup(payload=b'ALPHA CONTENT\r\n\x1a')
+            expected = snapshot()
+            output = execute('doswash', arg, input=keys, timeout=10)
+            assert token in output and snapshot() == expected, (flavor, arg, output)
+        for collision, keys, data in [(False, b'CBX', b'A'*256), (True, b'CBYX', b'R'*256),
+                                      (False, b'CBX', payload)]:
+            setup(collision, data)
+            execute('doswash', 'alpha.dat', input=keys, timeout=10)
+            assert snapshot() == ({'alpha.dat': data, 'beta.dat': b'B'*128}, {'alpha.dat': data}), flavor
+        print('WASH DOS sequential', flavor, '13 scenarios passed', flush=True)
+    report += ['', 'DOS with --dos-sequential passed 13 scenarios per emitter. '
+               'Checks cover file contents and selected output, including a 513-record copy.']
+
 assert all(hashlib.sha256(p.read_bytes()).hexdigest() == h for p,h in hashes.items())
 if len(sys.argv) > 1:
     Path(sys.argv[1]).write_text('\n'.join(report)+'\n')

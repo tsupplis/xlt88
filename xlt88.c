@@ -101,6 +101,7 @@ usage(FILE *out)
 	    "  xlt88 --dialect=mac --emit=asm80 source.mac review.asm\n"
 	    "\nOptions:\n"
 	    "  --target=msdos|cpm86                  Operating system (default: msdos)\n"
+	    "  --dos-sequential                     Separate DOS FCBs for reviewed sequential I/O\n"
 	    "  --dialect=asm80|m80|mac|rmac|com      Input reader (default: asm80, CP/M ASM)\n"
 	    "  --emit=nasm|asm86|masm3|drasm86|asm80  Override output assembler\n"
 	    "  --state-in=names.sym                 Read preferred symbol names\n"
@@ -171,7 +172,7 @@ main(int argc, char *argv[])
 	char *map_path = NULL, *map_temp = NULL;
 	FILE *fp = NULL, *out = NULL, *state = NULL, *map = NULL;
 	int arg = 1, normalized = 0, result = 1, binary = 0;
-	int explicit_emit = 0, discovery = 0;
+	int explicit_emit = 0, discovery = 0, sequential = 0;
 	int (*render)(const target_program_t *, FILE *, FILE *) = NULL;
 
 	while (arg < argc && argv[arg][0] == '-') {
@@ -179,6 +180,7 @@ main(int argc, char *argv[])
 		if (!strncmp(argv[arg], "--emit=", 7)) explicit_emit = 1;
 		if (!strcmp(argv[arg], "--target=msdos")) target = &msdos_backend;
 		else if (!strcmp(argv[arg], "--target=cpm86")) target = &cpm86_backend;
+		else if (!strcmp(argv[arg], "--dos-sequential")) sequential = 1;
 		else if (!strcmp(argv[arg], "--dialect=asm80")) { dialect = &asm80_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=m80")) { dialect = &m80_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=mac")) { dialect = &mac_dialect; binary = 0; }
@@ -201,6 +203,13 @@ main(int argc, char *argv[])
 		++arg;
 	}
 	if (argc - arg != 2) goto usage;
+	if (sequential) {
+		if (normalized || target != &msdos_backend) {
+			fputs("xlt88: --dos-sequential requires native DOS output\n", stderr);
+			return 1;
+		}
+		target = &msdos_sequential_backend;
+	}
 	if (normalized && target_program.report) {
 		fputs("xlt88: --opt-report requires native output\n", stderr);
 		return 1;

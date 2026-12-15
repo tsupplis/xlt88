@@ -55,7 +55,7 @@ adapts FE output; function 13 composes reset/select A/DMA/search. Version and
 OS structures remain native. Unknown/extension selectors pass through with
 warnings; this does not add automatic source-service coverage.
 
-DOS requires audited CP/M FCB uses, never an input-layout assertion. Private
+The default DOS path audits CP/M FCB uses before reusing storage. Private
 storage must be dedicated and bounded; safe 33-byte declarations may grow to
 36. Audited 12-byte name copies allow a literal caller count and optional
 attribute masking. Register-only leaf helpers may return conditionally.
@@ -65,6 +65,29 @@ bypass the load invalidates the proof, including during service dispatch.
 The first default FCB uses native PSP storage. Mixing it with private FCBs
 and accessing incompatible fields remain unsupported. Computed addresses
 refer to native memory.
+
+`--dos-sequential` keeps a separate 36-byte DOS FCB for each private CP/M
+object. Use this mode only after reviewing the source. It checks each file
+service and DE definition and requires a dedicated, unaliased DS reservation
+of at least 33 bytes. It leaves the source layout intact. The combined
+limit is 255 native slots, including one scratch slot for size queries.
+
+- Open and create clear S2 in the caller's FCB, import the drive and name,
+  strip attribute bits and initialize native state. The caller sets EX and
+  CR. Close uses the same slot. Create retains the existing-file check.
+- Sequential I/O imports EX, S2 and CR before each transfer. Success advances
+  the CP/M position. This includes a padded final read. EOF leaves it alone.
+- Function 35 requires 36 source bytes. It returns R0..R2 through a scratch
+  FCB so a size query cannot disturb an open file.
+- Random I/O, default FCBs for these services and ambiguous file selectors
+  are rejected. Directory search still uses its own private state.
+
+The source must manage valid DMA buffers, open/close order and matching
+names. Copying an open FCB does not duplicate its native state. RC and
+allocation entries are not maintained. This mode does not audit arbitrary
+subroutine accesses or prove dynamic DMA bounds. WASH15 exercises these
+contracts in `tests/washfile.py`. DISK7 still needs a port for its disk
+structures, version, user areas, free space and one dynamic selector.
 
 DOS search uses a private FCB and DTA. Function 26 updates the saved DMA
 offset and 13 restores 0080h and cancels the search. Only slot zero is written

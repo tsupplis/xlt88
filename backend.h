@@ -40,9 +40,14 @@ typedef struct backend {
 	bdos_emit_t (*prepare)(const emitter_t *, const unsigned char used[256]);
 	/* Base-page word used as the upper memory bound. Zero disables it. */
 	long memory_limit;
+	/* Optional separate native state for reviewed sequential programs.
+	 * Slots are one-based and belong to this translation only. */
+	void (*prepare_sequential)(const emitter_t *, unsigned slots);
+	int (*sequential_call)(const emitter_t *, long, unsigned long site, unsigned slot);
 } backend_t;
 
 extern const backend_t msdos_backend;
+extern const backend_t msdos_sequential_backend;
 extern const backend_t cpm86_backend;
 
 #endif

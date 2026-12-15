@@ -189,3 +189,26 @@ Do not turn reference patches into program-name translation rules.
 Use 8.3 filenames, lowercase underscore names and `_t` typedef suffixes.
 Keep ownership/interfaces explicit. Comment ABI, flags and non-obvious proofs.
 OS semantics belong in backends; assembler syntax belongs in emitters.
+
+## Compact memory model feasibility
+
+Today code, data and a local stack share one 64 KiB address space. A
+compact CP/M-86 CMD can give code and data independent 16-bit offsets,
+leaving more data space when translation expands the code.
+[XLT86's C option](https://archive.computerhistory.org/resources/access/text/2016/12/102762492-05-01-acc.pdf#page=8)
+supports this layout.
+
+A temporary ASM86 experiment split the generated Hello program, placed
+code at 0000h and data at 0100h, and ran GENCMD without the 8080 argument.
+The program printed only when CS differed from DS. A flat control stayed
+silent. Both split versions printed the greeting under emu2, including one
+with a jump to 9000h and the string at DS:8100h. Its CMD declared 36,912
+code bytes and 33,056 data bytes including gaps. This tested the toolchain.
+xlt88 still produces flat output.
+
+The smallest proposed implementation would preserve explicit RMAC CSEG
+and DSEG through layout, relocation and ASM86 emission for CP/M-86.
+Keep flat output as the default. Reject ambiguous pointers and inline
+messages until the segment of each load is known. For example, WASH15
+uses XTHL to read text following a CALL. The saved return address points
+into CS, while an ordinary data load uses DS. DOS COM would stay flat.

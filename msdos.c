@@ -222,6 +222,127 @@ copy_bytes(const emitter_t *out, const char *label, int length, int clear)
 	file_branch(out, "jnz", label, 0);
 }
 
+/* Private DOS FCBs live before the translated image, never in the
+ * application's FCBs or its free space after the last source object.
+ * The CALL/POP idiom also works with relocatable assembler output. */
+static void
+prepare_sequential(const emitter_t *out, unsigned slots)
+{
+	char size[16];
+	snprintf(size, sizeof(size), "%u", 36 * slots);
+	operand_t space = { .kind = operand_expression, .text = size, .resolve = literal_name };
+	file_branch(out, "jmp", "seqend", 0);
+	file_label(out, "seqbase", 0);
+	file_branch(out, "call", "seqdata", 0);
+	emit(out, output_reserve_bytes, NULL, space, no_operand);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+	file_label(out, "seqdata", 0);
+	step(out, "pop", reg("di"), no_operand);
+	step(out, "ret", no_operand, no_operand);
+
+	/* OPEN and MAKE reset S2 in the caller's FCB, where seqpos reads
+	 * it. A size query enters at seqname to preserve the open position. */
+	file_label(out, "seqopen", 0);
+	step(out, "mov", reg("si"), reg("dx"));
+	step(out, "add", reg("si"), imm(14));
+	step(out, "mov", operand(operand_byte_memory, "si"), imm(0));
+
+	/* DX addresses the CP/M object and DI the native one. A reused
+	 * filename must never inherit an old DOS handle or record size. */
+	file_label(out, "seqname", 0);
+	step(out, "mov", reg("si"), reg("dx"));
+	copy_bytes(out, "seqcopy", 12, 0);
+	copy_bytes(out, "seqzero", 24, 1);
+	step(out, "sub", reg("di"), imm(36));
+	step(out, "ret", no_operand, no_operand);
+
+	/* EX and S2 encode a 16 KiB extent, DOS uses a word block index.
+	 * Import the caller's position on every read/write, including rewinds. */
+	file_label(out, "seqpos", 0);
+	step(out, "mov", reg("si"), reg("dx"));
+	step(out, "add", reg("si"), imm(14));
+	step(out, "mov", reg("al"), mem("si"));
+	step(out, "and", reg("ax"), imm(63));
+	step(out, "mov", reg("cl"), imm(5));
+	step(out, "shl", reg("ax"), reg("cl"));
+	step(out, "sub", reg("si"), imm(2));
+	step(out, "mov", reg("cl"), mem("si"));
+	step(out, "and", reg("cl"), imm(31));
+	step(out, "or", reg("al"), reg("cl"));
+	step(out, "add", reg("di"), imm(12));
+	step(out, "mov", mem("di"), reg("ax"));
+	step(out, "add", reg("si"), imm(20));
+	step(out, "add", reg("di"), imm(20));
+	step(out, "mov", reg("al"), mem("si"));
+	step(out, "mov", mem("di"), reg("al"));
+	step(out, "sub", reg("di"), imm(32));
+	step(out, "ret", no_operand, no_operand);
+
+	/* Advance only on a successful record (including a padded DOS read).
+	 * Leave failed reads at their old CR. */
+	file_label(out, "seqnext", 0);
+	step(out, "or", reg("al"), reg("al"));
+	file_branch(out, "jnz", "seqret", 0);
+	step(out, "mov", reg("si"), reg("dx"));
+	step(out, "add", reg("si"), imm(32));
+	step(out, "mov", reg("ah"), mem("si"));
+	step(out, "inc", reg("ah"), no_operand);
+	step(out, "and", reg("ah"), imm(127));
+	step(out, "mov", mem("si"), reg("ah"));
+	file_branch(out, "jnz", "seqret", 0);
+	step(out, "sub", reg("si"), imm(20));
+	step(out, "mov", reg("ah"), mem("si"));
+	step(out, "inc", reg("ah"), no_operand);
+	step(out, "and", reg("ah"), imm(31));
+	step(out, "mov", mem("si"), reg("ah"));
+	file_branch(out, "jnz", "seqret", 0);
+	step(out, "add", reg("si"), imm(2));
+	step(out, "mov", reg("ah"), mem("si"));
+	step(out, "mov", reg("cl"), reg("ah"));
+	step(out, "and", reg("cl"), imm(192));
+	step(out, "inc", reg("ah"), no_operand);
+	step(out, "and", reg("ah"), imm(63));
+	step(out, "or", reg("ah"), reg("cl"));
+	step(out, "mov", mem("si"), reg("ah"));
+	file_label(out, "seqret", 0);
+	step(out, "ret", no_operand, no_operand);
+	file_label(out, "seqend", 0);
+}
+
+static int
+sequential_call(const emitter_t *out, long function, unsigned long site, unsigned slot)
+{
+	int transfer = function == 20 || function == 21;
+	if (!slot || (!transfer && function != 15 && function != 16 && function != 22 && function != 35)) return 0;
+	step(out, "push", reg("cx"), no_operand);
+	step(out, "push", reg("dx"), no_operand);
+	file_branch(out, "call", "seqbase", 0);
+	if (slot > 1) step(out, "add", reg("di"), imm(36 * (slot - 1)));
+	if (function == 15 || function == 22) file_branch(out, "call", "seqopen", 0);
+	if (function == 35) file_branch(out, "call", "seqname", 0);
+	if (transfer) file_branch(out, "call", "seqpos", 0);
+	step(out, "mov", reg("dx"), reg("di"));
+	file_call(out, function, site);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+	if (function == 35) step(out, "mov", reg("si"), reg("dx"));
+	step(out, "pop", reg("dx"), no_operand);
+	if (function == 35) {
+		/* Return only R0..R2. Neither FCB's current position changes. */
+		step(out, "mov", reg("di"), reg("dx"));
+		step(out, "add", reg("si"), imm(33));
+		step(out, "add", reg("di"), imm(33));
+		step(out, "mov", reg("cx"), mem("si"));
+		step(out, "mov", mem("di"), reg("cx"));
+		step(out, "add", reg("si"), imm(2));
+		step(out, "add", reg("di"), imm(2));
+		step(out, "mov", reg("cl"), mem("si"));
+		step(out, "mov", mem("di"), reg("cl"));
+	}
+	if (transfer) file_branch(out, "call", "seqnext", 0);
+	instruction(out, "pop", reg("cx"), no_operand);
+	return bdos_lowered;
+}
+
 static int
 search_bdos(const emitter_t *out, long function, unsigned long site)
 {
@@ -352,4 +473,13 @@ const backend_t msdos_backend = {
 	.exit_program = exit_program,
 	.stack_segment = NULL,
 	.file_call = file_call
+};
+
+const backend_t msdos_sequential_backend = {
+	.prepare = prepare,
+	.name = "msdos",
+	.bdos = bdos,
+	.exit_program = exit_program,
+	.prepare_sequential = prepare_sequential,
+	.sequential_call = sequential_call
 };

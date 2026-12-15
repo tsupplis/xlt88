@@ -1,4 +1,4 @@
-"""DOS random write and file size, with source CP/M record fields."""
+"""DOS sequential and random I/O and file size with CP/M record fields."""
 import os
 from pathlib import Path
 import subprocess
@@ -84,6 +84,59 @@ with tempfile.TemporaryDirectory() as directory:
                 expected = data[:start] + data[start + 128:start + 256] + data[start + 128:]
                 assert path.read_bytes() == expected, (flavor, default, position)
         print(flavor, 'private/default FCB: random overwrite/bookmark/extent and size/missing/24-bit count passed', flush=True)
+        # A size query must leave the open handle and current position intact.
+        # Check both directions across a 16 KiB extent and rewind explicitly.
+        path = work / 'seq.dat'
+        data = bytes(i % 251 for i in range(128 * 129 + 1))
+        path.write_bytes(data)
+        body = call(15, 0) + ' lxi d,buffer\n mvi c,26\n call 5\n'
+        body += ' mvi a,127\n sta file+32\n' + call(20, 0)
+        body += ' lda file+12\n cpi 1\n jnz failed\n lda file+32\n ora a\n jnz failed\n'
+        body += call(35) + ' lhld file+33\n mov a,l\n cpi 130\n jnz failed\n mov a,h\n ora a\n jnz failed\n'
+        body += ' lda file+35\n ora a\n jnz failed\n' + call(20, 0)
+        body += f' lda buffer\n cpi {data[16384]}\n jnz failed\n' + call(20, 0) + call(20, 1)
+        body += ' lda file+32\n cpi 2\n jnz failed\n xra a\n sta file+12\n sta file+32\n'
+        body += call(20, 0) + ' lda buffer\n ora a\n jnz failed\n' + call(16, 0)
+        build('seq', fixture(body, False), flavor, sequential=True)
+        assert b'FILE OK' in execute('seq', 'seq.dat') and path.read_bytes() == data
+        print(flavor, 'separate DOS FCB: extent, size during read, partial record, EOF and rewind passed', flush=True)
+
+        # Cross 32 extents so BDOS advances S2. A size query must preserve
+        # that position, but reopening with EX=CR=0 must return to record 0.
+        path = work / 'reopen.dat'
+        data = b'A'*128 + bytes(4095*128) + b'Z'*128
+        path.write_bytes(data)
+        dma = ' lxi d,buffer\n mvi c,26\n call 5\n'
+        body = call(15, 0) + dma + ' lxi b,4096\nmore: push b\n' + call(20, 0)
+        body += ' pop b\n dcx b\n mov a,b\n ora c\n jnz more\n'
+        body += call(35) + call(20, 0) + " lda buffer\n cpi 'Z'\n jnz failed\n" + call(16, 0)
+        body += ' xra a\n sta file+12\n sta file+32\n' + call(15, 0) + call(20, 0)
+        body += " lda buffer\n cpi 'A'\n jnz failed\n" + call(16, 0)
+        build('reopen', fixture(body, False), flavor, sequential=True)
+        output = execute('reopen', path.name, timeout=6)
+        assert b'FILE OK' in output and path.read_bytes() == data, (flavor, output)
+
+        # MAKE also owns S2. A stale high extent must not create a hole.
+        path = work / 'create.dat'
+        path.unlink(missing_ok=True)
+        body = ' mvi a,1\n sta file+14\n' + call(22, 0) + dma
+        body += " lxi h,buffer\n mvi b,128\nfill: mvi m,'Z'\n inx h\n dcr b\n jnz fill\n"
+        body += call(21, 0) + call(16, 0)
+        build('create', fixture(body, False), flavor, sequential=True)
+        output = execute('create', path.name, timeout=6)
+        assert b'FILE OK' in output and path.read_bytes() == b'Z'*128, (flavor, output, path.stat().st_size)
+        print(flavor, 'separate DOS FCB: reopen after 4097 records and single-record create passed', flush=True)
+
+    for text in (fixture(call(35), False).replace('ds 36', 'ds 33'),
+                 fixture(call(15), False).replace('ds 36', 'ds 32'),
+                 fixture(call(15), True), fixture(call(33), False),
+                 fixture(call(15), False).replace('mvi c,15', 'mvi c,15\n inx d')):
+        (work / 'bad.80').write_text(text)
+        (work / 'keep.asm').write_text('preserve')
+        result = subprocess.run([str(exe), '--dos-sequential', str(work/'bad.80'),
+                                 str(work/'keep.asm')], capture_output=True)
+        assert result.returncode and b'FCB' in result.stderr, result.stderr
+        assert (work / 'keep.asm').read_text() == 'preserve'
     # Reading across the random-field boundary or writing incompatible fields
     # must remain an atomic rejection on either storage path.
     for default in (False, True):

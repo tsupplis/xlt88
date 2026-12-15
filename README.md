@@ -24,6 +24,19 @@ other extensions select NASM. `--emit` overrides that choice. Input dialect
 and OS are never inferred from extensions. Use `./xlt88 --help` for all options.
 Readers: asm80, m80, mac, rmac, com. Emitters: nasm, asm86, masm3, drasm86, asm80.
 For NASM CP/M output, assemble a flat binary then use bin2cmd to create a CMD.
+
+The default DOS translation audits in-place file control blocks (FCBs).
+For reviewed sequential programs that manipulate their own CP/M FCBs,
+use separate DOS storage. For example, the unchanged WASH15 source builds with
+
+```sh
+./xlt88 --target=msdos --dos-sequential --dialect=m80 examples/wash15.asm wash.asm
+nasm -f bin wash.asm -o wash.com
+```
+
+This mode requires a review of DMA bounds, file lifetimes and CP/M-specific
+fields. See the [file service contract](api.md) before using it.
+
 MASM 3 and RASM-86 use the tested Microsoft LINK/EXE2BIN packaging path:
 
 ```sh
