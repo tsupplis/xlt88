@@ -23,6 +23,21 @@ faraway: cpi 7
 message: db 'BRANCH OK$'
  end
 '''
+# The backward displacement includes the two-byte DEC and JNZ itself.
+# The forward gap includes neither the JZ nor its removed long transfer.
+limits = ''' org 100h
+ mvi b,2
+again: dcr b
+''' + ' nop\n' * 124 + ''' jnz again
+ xra a
+ jz forward
+''' + ' nop\n' * 127 + '''forward: mvi c,9
+ lxi d,message
+ call 5
+ jmp 0
+message: db 'LIMITS OK$'
+ end
+'''
 with tempfile.TemporaryDirectory() as directory:
     work=Path(directory)
     for target in ('msdos','cpm86'):
@@ -30,4 +45,9 @@ with tempfile.TemporaryDirectory() as directory:
         for flavor in ('nasm','asm86','masm3','drasm86'):
             build('branch',source,flavor)
             assert b'BRANCH OK' in execute('branch'), (target,flavor)
+            build('limits',limits,flavor)
+            image = ((work/'limits.com').read_bytes() if target == 'msdos'
+                     else (work/'limits.cmd').read_bytes()[384:])
+            assert b'\x75\x80' in image and b'\x74\x7f' in image, (target,flavor)
+            assert b'LIMITS OK' in execute('limits'), (target,flavor)
             print(target,flavor,'near/backward/far branches and flags passed',flush=True)

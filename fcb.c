@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "fcb.h"
+#include "flow.h"
 #include "fcbaddr.h"
 #include "fcbapi.h"
 #include "fcbdef.h"
@@ -12,11 +13,14 @@ equal(const char *a, const char *b)
 	return symbol_equal(a, b);
 }
 
-static long
-address_value(const symbol_table_t *symbols, const char *text)
+static int
+bdos_entry(const source_program_t *source, const symbol_table_t *symbols, size_t i)
 {
-	long value;
-	return symbols_eval(symbols, text, -1, &value) ? value : -1;
+	const statement_t *stmt = &source->records[i].statement;
+	long address;
+	if (source->bindings)
+		return source->bindings[i].target < 0 && source->bindings[i].address == 5;
+	return flow_transfer(stmt) && symbols_eval(symbols, stmt->first, -1, &address) && address == 5;
 }
 
 static size_t
@@ -65,37 +69,74 @@ record_read(const symbol_table_t *symbols, const char *text, int width)
 	return object;
 }
 
-static int
-transfer(const statement_t *stmt)
+static size_t
+next_op(const source_program_t *source, size_t i)
 {
-	return stmt->opcode[0] == 'j' || equal(stmt->opcode, "call") ||
-	    equal(stmt->opcode, "cz") || equal(stmt->opcode, "cnz") ||
-	    equal(stmt->opcode, "cc") || equal(stmt->opcode, "cnc") ||
-	    equal(stmt->opcode, "cp") || equal(stmt->opcode, "cm") ||
-	    equal(stmt->opcode, "cpe") || equal(stmt->opcode, "cpo");
+	while (i < source->count && !source->records[i].statement.opcode[0]) ++i;
+	return i;
 }
 
-/* Recognize the bounded semantics of a 12-byte name copy, not a routine name.
- * Labels inside the region may only be entered through its own loop edge. */
 static int
-name_copy(const source_program_t *source, size_t start)
+name_count(const statement_t *s)
 {
-	static const char *const ops[] = {"mvi", "mov", "stax", "inx", "inx", "dcr", "jnz", "ret"};
-	static const char *const first[] = {"b", "a", "d", "h", "d", "b"};
-	size_t j;
-	if (start + 8 > source->count) return 0;
-	for (j = 0; j < 8; ++j) {
-		const statement_t *stmt = &source->records[start + j].statement;
-		if (!equal(stmt->opcode, ops[j])) return 0;
-		if (j < 6 && !equal(stmt->first, first[j])) return 0;
-		if (j == 0 && symbol_number(stmt->second) != 12) return 0;
-		if (j == 1 && !equal(stmt->second, "m")) return 0;
-		if (j > 1 && stmt->second[0]) return 0;
-		if (j == 6 && (!source->records[start + 1].statement.label[0] ||
-		    !equal(stmt->first, source->records[start + 1].statement.label))) return 0;
-		if (j == 7 && stmt->first[0]) return 0;
+	return equal(s->opcode, "mvi") && equal(s->first, "b") && symbol_number(s->second) == 12;
+}
+
+/* Return the exclusive end of a verified copier. The counter can be
+ * initialized here or immediately before every call. The only internal
+ * branch must repeat the read, never reinitialize the counter. */
+static size_t
+name_copy(const source_program_t *source, const symbol_table_t *symbols,
+    size_t start, int *caller_count)
+{
+	static const char *const ops[] = {"mov", "stax", "inx", "inx", "dcr", "jnz", "ret"};
+	static const char *const first[] = {"a", "d", "h", "d", "b"};
+	size_t loop, i = start;
+	*caller_count = !name_count(&source->records[start].statement);
+	if (!*caller_count) i = next_op(source, i + 1);
+	loop = i;
+	for (size_t j = 0; j < sizeof(ops) / sizeof(*ops); ++j) {
+		const statement_t *stmt;
+		if (i >= source->count) return 0;
+		stmt = &source->records[i].statement;
+		if (j == 1 && equal(stmt->opcode, "ani") && symbol_number(stmt->first) == 127 && !stmt->second[0]) {
+			i = next_op(source, i + 1);
+			if (i >= source->count) return 0;
+			stmt = &source->records[i].statement;
+		}
+		if (!equal(stmt->opcode, ops[j]) || (j < 5 && !equal(stmt->first, first[j]))) return 0;
+		if (j == 0 ? !equal(stmt->second, "m") : stmt->second[0]) return 0;
+		if (j == 5) {
+			const symbol_t *target = binding(symbols, stmt->first);
+			if (!target || target->is_equ || next_op(source, target->line - 1) != loop) return 0;
+		}
+		if (j == 6) return stmt->first[0] ? 0 : i + 1;
+		i = next_op(source, i + 1);
 	}
-	return 1;
+	return 0;
+}
+
+/* A straight-line register helper cannot dereference a caller's FCB.
+ * Conditional returns are safe when the remaining path ends in RET. */
+static size_t
+register_leaf(const source_program_t *source, size_t start)
+{
+	static const char *const ops[] = {
+		"mov", "cmp", "add", "adc", "sub", "sbb", "ora", "ana", "xra", "inr", "dcr",
+		"cma", "cmc", "stc", "ral", "rar", "rlc", "rrc", "nop",
+		"rz", "rnz", "rc", "rnc", "rp", "rm", "rpe", "rpo"
+	};
+	for (size_t i = start; i < source->count; i = next_op(source, i + 1)) {
+		const statement_t *s = &source->records[i].statement;
+		const char *op = s->opcode;
+		if (equal(op, "ret")) return i + 1;
+		if (equal(s->first, "m") || equal(s->second, "m")) return 0;
+		if ((equal(op, "ani") || equal(op, "cpi")) && symbol_number(s->first) >= 0) continue;
+		size_t j;
+		for (j = 0; j < sizeof(ops) / sizeof(*ops); ++j) if (equal(op, ops[j])) break;
+		if (j == sizeof(ops) / sizeof(*ops)) return 0;
+	}
+	return 0;
 }
 
 void
@@ -109,6 +150,13 @@ fcb_destroy(fcb_plan_t *plan)
 int
 fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
     const long *functions, fcb_plan_t *plan, FILE *diagnostics)
+{
+	return fcb_analyze_sets(source, symbols, functions, NULL, plan, diagnostics);
+}
+
+int
+fcb_analyze_sets(const source_program_t *source, const symbol_table_t *symbols,
+    const long *functions, const os_values_t *sets, fcb_plan_t *plan, FILE *diagnostics)
 {
 	unsigned char *objects = NULL, *allowed = NULL;
 	size_t *regions = NULL;
@@ -129,7 +177,7 @@ fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
 		const statement_t *stmt = &source->records[i].statement;
 		size_t load;
 		const symbol_t *object;
-		if (!transfer(stmt) || address_value(symbols, stmt->first) != 5 || !fcb_function(functions[i])) continue;
+		if (!bdos_entry(source, symbols, i) || !fcb_function(functions[i])) continue;
 		found = 1;
 		{
 			fcb_address_t address;
@@ -167,51 +215,69 @@ fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
 				problem = "FCB storage has an untracked label alias"; goto done;
 			}
 	}
-	/* Discover and verify all calls to bounded name-copy routines. */
+	/* Audit every entry to a helper, including each caller's own count. */
 	for (i = 0; i < count; ++i) {
 		const statement_t *stmt = &source->records[i].statement;
 		const symbol_t *routine, *object;
-		size_t load, origin, start;
-		long address;
-		if (!equal(stmt->opcode, "call") || address_value(symbols, stmt->first) == 5) continue;
+		size_t start, end;
+		int caller_count;
+		if (!equal(stmt->opcode, "call") || bdos_entry(source, symbols, i)) continue;
 		problem = "unrecognized subroutine may expose FCB storage";
 		routine = binding(symbols, stmt->first);
 		if (!routine || routine->is_equ) goto done;
-		start = routine->line - 1;
-		if (!name_copy(source, start)) goto done;
-		load = previous(source, i); origin = previous(source, load);
-		if (load == count || origin == count || stmt->label[0] || source->records[load].statement.label[0]) goto done;
-		stmt = &source->records[load].statement;
-		object = binding(symbols, stmt->second);
-		if (!equal(stmt->opcode, "lxi") || !equal(stmt->first, "d") || !object || !objects[object->id - 1]) goto done;
-		stmt = &source->records[origin].statement;
-		if (!equal(stmt->opcode, "lxi") || !equal(stmt->first, "h") ||
-		    !symbols_eval(symbols, stmt->second, -1, &address) || (address != 0x5c && address != 0x6c)) goto done;
-		allowed[load] = allowed[i] = 1;
-		for (j = start; j < start + 8; ++j) regions[j] = start + 1;
+		start = next_op(source, routine->line - 1);
+		if (start == count) goto done;
+		end = name_copy(source, symbols, start, &caller_count);
+		if (end) {
+			size_t load = previous(source, i), origin;
+			long address;
+			if (load == count || fcb_entry(source, i) || fcb_entry(source, load)) goto done;
+			if (caller_count) {
+				if (!name_count(&source->records[load].statement)) goto done;
+				load = previous(source, load);
+				if (load == count || fcb_entry(source, load)) goto done;
+			}
+			origin = previous(source, load);
+			if (origin == count) goto done;
+			stmt = &source->records[load].statement;
+			object = binding(symbols, stmt->second);
+			if (!equal(stmt->opcode, "lxi") || !equal(stmt->first, "d") || !object || !objects[object->id - 1]) goto done;
+			stmt = &source->records[origin].statement;
+			if (!equal(stmt->opcode, "lxi") || !equal(stmt->first, "h") ||
+			    !symbols_eval(symbols, stmt->second, -1, &address) || (address != 0x5c && address != 0x6c)) goto done;
+			allowed[load] = 1;
+		} else if (!(end = register_leaf(source, start))) goto done;
+		allowed[i] = 1;
+		for (j = start; j < end; ++j) {
+			if (regions[j] && regions[j] != start + 1) goto done;
+			regions[j] = start + 1;
+		}
 	}
 	for (i = 0; i < count; ++i) {
 		const statement_t *stmt = &source->records[i].statement;
 		const symbol_t *dest;
-		/* No control transfer may enter the middle of the audited copier. */
-		if (transfer(stmt) && (dest = binding(symbols, stmt->first)) && !dest->is_equ) {
-			size_t entry = dest->line - 1;
-			while (entry < count && !source->records[entry].statement.opcode[0]) ++entry;
+		/* Only the verified loop edge may enter the middle of a helper. */
+		if (flow_transfer(stmt) && (source->bindings ? source->bindings[i].target >= 0 :
+		    (dest = binding(symbols, stmt->first)) && !dest->is_equ)) {
+			size_t entry = source->bindings ? (size_t)source->bindings[i].target : dest->line - 1;
+			entry = next_op(source, entry);
 			if (entry < count && (equal(source->records[entry].statement.opcode, "db") ||
 			    equal(source->records[entry].statement.opcode, "dw") || equal(source->records[entry].statement.opcode, "ds"))) {
 				problem = "transfer to data cannot be audited"; goto done;
 			}
 			if (entry < count && regions[entry] &&
 			    !(allowed[i] && equal(stmt->opcode, "call") && entry + 1 == regions[entry]) &&
-			    !(regions[i] == regions[entry] && equal(stmt->opcode, "jnz") && entry == regions[entry])) {
-				problem = "control transfer enters audited name-copy routine"; goto done;
+			    !(regions[i] == regions[entry] && equal(stmt->opcode, "jnz"))) {
+				problem = "control transfer enters audited FCB helper"; goto done;
 			}
 		}
 		if (regions[i]) {
 			if (regions[i] == i + 1) {
-				size_t before = previous(source, i);
-				if (before == count || !equal(source->records[before].statement.opcode, "jmp")) {
-					problem = "name-copy routine can be entered by fallthrough"; goto done;
+				size_t before = i;
+				while (before && !source->records[before-1].statement.opcode[0]) --before;
+				if (!before || (!equal(source->records[before-1].statement.opcode, "jmp") &&
+				    !equal(source->records[before-1].statement.opcode, "ret"))) {
+					problem = "FCB helper can be entered by fallthrough"; goto done;
 				}
 			}
 			continue;
@@ -228,9 +294,9 @@ fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
 		    equal(stmt->first, "m")) {
 			size_t load = previous(source, i);
 			long offset = 0, address;
-			if (stmt->label[0]) { problem = "indirect read has an alternate entry"; goto done; }
+			if (fcb_entry(source, i)) { problem = "indirect read has an alternate entry"; goto done; }
 			while (load != count && equal(source->records[load].statement.opcode, "inx") &&
-			    equal(source->records[load].statement.first, "h") && !source->records[load].statement.label[0]) {
+			    equal(source->records[load].statement.first, "h") && !fcb_entry(source, load)) {
 				++offset; load = previous(source, load);
 			}
 			problem = "indirect read address is not proven outside FCB metadata";
@@ -264,14 +330,16 @@ fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
 		if ((equal(stmt->opcode, "inx") || equal(stmt->opcode, "dcx")) && equal(stmt->first, "sp")) {
 			problem = "stack pointer arithmetic cannot be audited"; goto done;
 		}
-		if (transfer(stmt) && address_value(symbols, stmt->first) == 5 && functions[i] == 26) {
-			size_t load = previous(source, previous(source, i));
-			const symbol_t *buffer = load < count ? binding(symbols, source->records[load].statement.second) : NULL;
+		if (bdos_entry(source, symbols, i) && (functions[i] == 26 ||
+		    (sets && memchr(sets[i].values, 26, sets[i].count)))) {
+			fcb_address_t address;
+			const symbol_t *buffer;
 			long size;
 			size_t storage;
 			problem = "DMA must reference dedicated DS storage of at least 128 bytes";
-			if (!buffer || objects[buffer->id - 1] || !equal(source->records[load].statement.opcode, "lxi") ||
-			    !equal(source->records[load].statement.first, "d") ||
+			if (!fcb_address_before(source, i, &address)) goto done;
+			buffer = binding(symbols, address.expression);
+			if (!buffer || objects[buffer->id - 1] ||
 			    !storage_find(source, symbols, buffer, &storage, &size) || size < 128) goto done;
 		}
 
@@ -290,10 +358,10 @@ fcb_analyze(const source_program_t *source, const symbol_table_t *symbols,
 				problem = "computed address cannot be relocated with FCB storage"; goto done;
 			}
 		}
-		if (transfer(stmt)) {
+		if (flow_transfer(stmt)) {
 			long address = symbol_value(symbols, stmt->first);
 			if (address >= 0 && address != 0 && address != 5) { problem = "numeric transfer cannot be audited for FCB aliases"; goto done; }
-			if (!equal(stmt->opcode, "jmp") && stmt->opcode[0] == 'c' && address_value(symbols, stmt->first) != 5 && !allowed[i]) {
+			if (!equal(stmt->opcode, "jmp") && stmt->opcode[0] == 'c' && !bdos_entry(source, symbols, i) && !allowed[i]) {
 				problem = "unrecognized subroutine may expose FCB storage"; goto done;
 			}
 		}

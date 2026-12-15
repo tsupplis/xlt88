@@ -2,7 +2,9 @@
 import hashlib
 import os
 import re
+import tempfile
 from collections import Counter
+from pathlib import Path
 from toolrun import exe, assembler, gencmd, runner, cmd_span
 
 
@@ -164,6 +166,83 @@ def listing_size(path, code_bytes=None):
     return counts, ops
 
 
+def stack_probes(work, program, report):
+    """Replay the actual SS:SP setup bytes with IF initially clear and set."""
+    report += ['', '| Stack site | SS after | SP | IF after (entry 0 / 1) |',
+               '| --- | --- | --- | --- |']
+    for name in ('fresh', 'same'):
+        image = (work/(name+'.cmd')).read_bytes()[128:]
+        listing = (work/(name+'.lst')).read_text()
+        sites = re.findall(r'^ ([0-9A-F]{4}) BC[0-9A-F]{4}\s+.*?\bMOV\s+SP,', listing, re.I | re.M)
+        assert len(sites) == (2 if program == 'disk' else 1), (name, sites)
+        for index, address in enumerate(sites):
+            pos = int(address, 16)
+            sp = int.from_bytes(image[pos+1:pos+3], 'little')
+            # Only replay the reviewed straight-line register loads and CLI/STI.
+            setup = {
+                ('wash', 'fresh'): 'fa 8cd8 8ed0', ('wash', 'same'): 'fa 8cde 8ed6',
+                ('disk', 'fresh'): '8cd8 fa 8ed0', ('disk', 'same'): '8cde 8ed6'
+            }[program, name]
+            reset_sp_only = index and name == 'fresh'
+            prefix = bytes.fromhex('' if reset_sp_only else setup)
+            enable = name == 'fresh' and not index
+            code = image[pos-len(prefix):pos+3+enable]
+            assert code == prefix + b'\xbc' + sp.to_bytes(2, 'little') + (b'\xfb' if enable else b'')
+            assert image[pos+3] != 0xfb or enable
+            assert 0x400 <= sp < 0xff00
+            flags = (1, 1) if enable else (0, 0) if program == 'wash' else (0, 1)
+            with tempfile.TemporaryDirectory() as directory:
+                probe = Path(directory)
+                command, _, execute = runner(probe, 'msdos')
+                for entry, expected in enumerate(flags):
+                    # Deliberately separate SS from DS to expose an omitted reload.
+                    source = f"""bits 16
+cpu 8086
+org 100h
+cli
+mov ax,ds
+inc ax
+mov ss,ax
+mov sp,3f0h
+{'sti' if entry else 'cli'}
+db {','.join(map(str, code))}
+pushf
+pop bx
+cli
+mov dx,ss
+mov cx,sp
+mov ax,ds
+mov ss,ax
+mov sp,0fffeh
+sti
+{ 'inc ax' if reset_sp_only else '' }
+cmp dx,ax
+jne failed
+cmp cx,{sp}
+jne failed
+and bx,200h
+cmp bx,{expected * 512}
+jne failed
+mov dx,good
+jmp print
+failed: mov dx,bad
+print: mov ah,9
+int 21h
+int 20h
+good: db 'OK$'
+bad: db 'FAIL$'
+"""
+                    (probe/'stack.asm').write_text(source)
+                    command([os.environ.get('NASM', 'nasm'), '-f', 'bin', 'stack.asm', '-o', 'stack.com'])
+                    result = execute('stack', timeout=5).strip()
+                    assert result == b'OK', (program, name, index, entry, result)
+            label = 'ported XLT86' if name == 'fresh' else 'xlt88'
+            site = 'reset' if index else 'startup'
+            segment = 'unchanged' if reset_sp_only else 'DS'
+            report.append(f'| {label} {site} | {segment} | {sp:04X}h | {flags[0]} / {flags[1]} |')
+    report += ['', 'Isolated CMD excerpts under emulation. IF checks do not test hardware interrupt delivery.', '']
+
+
 def fresh_compare(work, source, dialect, program, report, native_port=None):
     """Return fresh/ported baseline and xlt88 names for runtime comparison."""
     command, build, _ = runner(work, 'cpm86')
@@ -237,4 +316,6 @@ def fresh_compare(work, source, dialect, program, report, native_port=None):
         report.append(f'| {label} | {a} | {b} | {b-a:+d} |')
         remaining -= selected
     report += ['', 'Families include OS adapter instructions; raw xlt88 precedes any explicit ES port.', '']
+    if program in ('wash', 'disk'):
+        stack_probes(work, program, report)
     return 'fresh', 'sameport' if native_port is not None else 'same'

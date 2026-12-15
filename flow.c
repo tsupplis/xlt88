@@ -20,6 +20,14 @@ condition(const char *op)
 	return 0;
 }
 
+int
+flow_transfer(const statement_t *stmt)
+{
+	const char *op = stmt->opcode;
+	return !strcmp(op, "jmp") || !strcmp(op, "call") ||
+	    ((*op == 'c' || *op == 'j') && condition(op + 1));
+}
+
 static int
 data(const char *op)
 {
@@ -76,17 +84,78 @@ flow_build(const source_program_t *source, flow_graph_t *graph)
 		node->next = i + 1 < source->count ? (long)i + 1 : -1;
 		node->target = -1;
 		node->conditional = *op && condition(op + 1);
-		if (record->problem || data(op)) node->kind = flow_barrier;
+		/* EQU defines a symbol but emits no bytes and has no entry point. */
+		if (record->problem) node->kind = flow_barrier;
+		else if (!strcmp(op, "equ") || (source->bindings && source->bindings[i].transparent))
+			node->kind = flow_next;
+		else if (data(op)) node->kind = flow_barrier;
 		else if (!strcmp(op, "jmp") || (*op == 'j' && node->conditional)) node->kind = flow_branch;
 		else if (!strcmp(op, "call") || (*op == 'c' && node->conditional)) node->kind = flow_call;
 		else if (!strcmp(op, "ret") || (*op == 'r' && node->conditional)) node->kind = flow_return;
 		else if (!strcmp(op, "pchl") || !strcmp(op, "rst")) node->kind = flow_indirect;
 		else node->kind = ordinary(op) ? flow_next : flow_barrier;
 		if (node->kind == flow_branch || node->kind == flow_call)
-			node->target = destination(source, stmt->first);
+			node->target = source->bindings ? source->bindings[i].target : destination(source, stmt->first);
 		if ((node->kind == flow_branch || node->kind == flow_return) && !node->conditional)
 			node->next = -1;
 		if (node->kind == flow_indirect || node->kind == flow_barrier) node->next = -1;
 	}
 	return 1;
+}
+
+static size_t
+code_at(const source_program_t *source, long index)
+{
+	if (index < 0) return source->count;
+	size_t i = (size_t)index;
+	while (i < source->count && !source->records[i].statement.opcode[0]) ++i;
+	return i;
+}
+
+/* A capacity loop compares the last permitted byte in DE with the next
+ * buffer endpoint in HL. Prove the comparison and its back edge before
+ * allowing the target to treat overflow as an out-of-range endpoint. */
+size_t
+flow_limit_step(const source_program_t *source, size_t load, long (*number)(const char *))
+{
+	static const struct { const char *op, *first, *second; } scan[] = {
+		{"dcx","h",NULL}, {"xchg",NULL,NULL}, {"lhld",NULL,NULL},
+		{"inx","b",NULL}, {"push","d",NULL}, {"lxi","d",NULL},
+		{"dad","d",NULL}, {"pop","d",NULL}, {"call",NULL,NULL},
+		{"jnc",NULL,NULL}, {"dcx","b",NULL}
+	}, compare[] = {
+		{"mov","a","d"}, {"cmp","h",NULL}, {"rnz",NULL,NULL},
+		{"mov","a","e"}, {"cmp","l",NULL}, {"ret",NULL,NULL}
+	};
+	size_t i = load, loop = 0, step = 0, branch = 0, check = 0;
+	if (!source->bindings) return 0;
+	for (size_t j = 0; j < sizeof(scan) / sizeof(*scan); ++j) {
+		i = code_at(source, (long)i + 1);
+		if (i >= source->count) return 0;
+		const statement_t *s = &source->records[i].statement;
+		if (strcmp(s->opcode, scan[j].op) ||
+		    (scan[j].first && !same_name(s->first, scan[j].first))) return 0;
+		/* Other strides, including FFFFh for decrement, need wrapping DAD. */
+		if (!strcmp(s->opcode, "lxi") && number(s->second) != 128) return 0;
+		if (!strcmp(s->opcode, "inx")) loop = i;
+		if (!strcmp(s->opcode, "dad")) step = i;
+		if (!strcmp(s->opcode, "call")) check = code_at(source, source->bindings[i].target);
+		if (!strcmp(s->opcode, "jnc")) branch = i;
+	}
+	if (code_at(source, source->bindings[branch].target) != loop) return 0;
+	for (size_t j = 0; j < sizeof(compare) / sizeof(*compare); ++j) {
+		if (check >= source->count) return 0;
+		const statement_t *s = &source->records[check].statement;
+		if (strcmp(s->opcode, compare[j].op) ||
+		    (compare[j].first && !same_name(s->first, compare[j].first)) ||
+		    (compare[j].second && !same_name(s->second, compare[j].second))) return 0;
+		check = code_at(source, (long)check + 1);
+	}
+	for (size_t j = 0; j < source->count; ++j) {
+		if (!strcmp(source->records[j].statement.opcode, "pchl")) return 0;
+		if (j == branch || source->bindings[j].target < 0) continue;
+		size_t entry = code_at(source, source->bindings[j].target);
+		if (entry > load && entry <= branch) return 0;
+	}
+	return step + 1;
 }

@@ -9,28 +9,6 @@ from toolrun import runner, root, exe, assembler, gencmd, env, cmd_span
 from xltref import fresh_compare
 
 
-def pointer_port(text, flavor):
-    """Reviewed DISK7 ES consumers, kept out of production translation.
-
-    These are the five segment overrides already present in the supplied
-    reference. They do not resolve the source's allocation/CP/M 3 assumptions.
-    """
-    label = (lambda name: '$'+name.upper()) if flavor == 'nasm' else (lambda name: 's'+name.lower())
-    first = text.index(label('frestor')+':')
-    last = text.index(label('free20')+':', first)
-    block = text[first:last]
-    assert block.count('[bx]') == 6, block  # Four DPB reads, two CP/M 3 DMA accesses.
-    block = block.replace('[bx]', '[es:bx]' if flavor == 'nasm' else 'es:[bx]', 4)
-    if flavor in ('asm86', 'drasm86'):
-        block = block.replace('byte ptr es:[bx]', 'es:byte ptr [bx]')
-    text = text[:first]+block+text[last:]
-    first = text.index(label('gspbyt')+':')
-    last = text.index(label('gsplup')+':', first)
-    block = text[first:last]
-    assert block.count('[si]') == 1, block
-    block = block.replace('[si]', '[es:si]' if flavor == 'nasm' else 'es:[si]')
-    return text[:first]+block+text[last:]
-
 source = root / 'examples/disk7.mac'
 reference = root / 'examples/ref/disk7.a86'
 hashes = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, reference)}
@@ -74,8 +52,7 @@ with tempfile.TemporaryDirectory() as directory:
         report.append(f'- {case}: passed twice with identical transcripts; fixture files unchanged.')
         print('DISK7 reference', case, 'repeatable', flush=True)
     env['EMU2_DEFAULT_DRIVE'] = 'C:'
-    fresh, same = fresh_compare(work, source, 'mac', 'disk', report,
-                               native_port=lambda text: pointer_port(text, 'asm86'))
+    fresh, same = fresh_compare(work, source, 'mac', 'disk', report)
     env['EMU2_DEFAULT_DRIVE'] = 'A:'
     for case, keys, token in cases:
         for name in (fresh, same):
@@ -89,9 +66,9 @@ with tempfile.TemporaryDirectory() as directory:
             copy_reference = output, snapshot
         else:
             assert (output, snapshot) == copy_reference, name
-    report += ['Fresh XLT86 and identical-input xlt88 explicit ports match four reference transcripts and cross-drive copy.', '']
+    report += ['Ported XLT86 and unpatched identical-input xlt88 match four reference transcripts and cross-drive copy.', '']
     report += ['', f'Reference loaded span: {reference_span} bytes (includes data/padding).', '',
-               '## Raw translation and explicit ES port', '',
+               '## Unpatched translation', '',
                '| Emitter | Result | Raw loaded span |', '| --- | --- | ---: |']
     detail = ''
     for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
@@ -105,20 +82,25 @@ with tempfile.TemporaryDirectory() as directory:
         # not a report-only outcome (ASM86's expression stack was repaired).
         build('diskout', source.read_bytes(), flavor, dialect='mac')
         env['EMU2_DEFAULT_DRIVE'] = 'A:'
-        raw = execute('diskout', '*.dat', input=b'X', console=True, timeout=15)
-        assert b'ALPHA' in raw
-        raw_equal = raw == baseline['exit']
-        env['EMU2_DEFAULT_DRIVE'] = 'C:'
-        build('diskport', source.read_bytes(), flavor, dialect='mac',
-              patch=lambda text: pointer_port(text, flavor))
-        env['EMU2_DEFAULT_DRIVE'] = 'A:'
+        assembly = (work/'diskout.asm').read_text()
+        # Four DPB reads and the vector read, excluding the two ordinary DMA accesses.
+        assert assembly.count({'nasm': '[es:bx]', 'masm3': 'byte ptr es:[bx]'}.get(
+            flavor, 'es:byte ptr [bx]')) == 4, flavor
+        assert assembly.count('[es:si]' if flavor == 'nasm' else 'es:[si]') == 1, flavor
+        env['EMU2_CPM_DISK_A'] = '2k'
+        try:
+            expected = execute('diskref', '*.dat', input=b'X', console=True, timeout=15)
+            assert b'bytes free' in expected and expected != baseline['exit']
+            assert execute('diskout', '*.dat', input=b'X', console=True, timeout=15) == expected
+        finally:
+            del env['EMU2_CPM_DISK_A']
         for case, keys, token in cases:
-            output = execute('diskport', '*.dat', input=keys, console=True, timeout=15)
+            output = execute('diskout', '*.dat', input=keys, console=True, timeout=15)
             assert output == baseline[case], (flavor, case, output, baseline[case])
             assert {p.name: p.read_bytes() for p in files.iterdir()} == contents
         # Compare a real cross-drive copy, including CP/M record padding.
         copied = []
-        for program in ('diskref', 'diskport'):
+        for program in ('diskref', 'diskout'):
             for path in destination.iterdir():
                 path.unlink()
             output = execute(program, 'alpha.dat', input=b'CB:\nX', timeout=15)
@@ -127,7 +109,7 @@ with tempfile.TemporaryDirectory() as directory:
             copied.append((output, snapshot))
             assert {p.name: p.read_bytes() for p in files.iterdir()} == contents
         assert copied[0] == copied[1], (flavor, copied)
-        outcome = f'raw startup transcript equal: {raw_equal}; explicit ES port: four transcripts and copy match'
+        outcome = 'four transcripts, 2 KiB startup and copy match'
         report.append(f'| {flavor} | {outcome} | {cmd_span(work/"diskout.cmd")} |')
         print('DISK7', flavor, outcome, flush=True)
         detail = diagnostics

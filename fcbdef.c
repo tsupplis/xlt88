@@ -2,7 +2,9 @@
  * CP/M; the remainder belongs to native DOS after a translated file call.
  * Arbitrary computed memory has native target semantics. Keep identifiable
  * accesses to incompatible fields diagnostic without emulating CP/M memory. */
+#include <ctype.h>
 #include <string.h>
+#include "flow.h"
 #include "fcbdef.h"
 #include "fcbaddr.h"
 #include "fcbapi.h"
@@ -11,19 +13,20 @@
 static int
 pair(const char *name)
 {
-	if (!strcmp(name, "b")) return 0;
-	if (!strcmp(name, "d")) return 1;
-	if (!strcmp(name, "h")) return 2;
+	if (symbol_equal(name, "b")) return 0;
+	if (symbol_equal(name, "d")) return 1;
+	if (symbol_equal(name, "h")) return 2;
 	return -1;
 }
 
 static int
 byte_register(const char *name)
 {
+	static const char names[] = "bcdehl";
 	const char *found;
 	if (!name[0] || name[1]) return -1;
-	found = strchr("bcdehl", name[0]);
-	return found ? (int)(found - "bcdehl") : -1;
+	found = strchr(names, tolower((unsigned char)name[0]));
+	return found ? (int)(found - names) : -1;
 }
 
 static long
@@ -68,8 +71,9 @@ fcb_default_plan(const source_program_t *source, const symbol_table_t *symbols,
 		const statement_t *stmt = &source->records[i].statement;
 		fcb_address_t address;
 		long value;
-		if (!symbols_eval(symbols, stmt->first, -1, &value) || value != 5 ||
-		    !fcb_function(functions[i])) continue;
+		if (!flow_transfer(stmt) || !fcb_function(functions[i])) continue;
+		if (source->bindings ? source->bindings[i].address != 5 :
+		    !symbols_eval(symbols, stmt->first, -1, &value) || value != 5) continue;
 		if (!fcb_address_before(source, i, &address) ||
 		    !symbols_eval(symbols, address.expression, -1, &value) || value != 0x5c) {
 			others = 1;
@@ -88,7 +92,7 @@ fcb_default_plan(const source_program_t *source, const symbol_table_t *symbols,
 		const char *op = stmt->opcode;
 		long value;
 		int reg = pair(stmt->first);
-		if (stmt->label[0]) forget(bytes);
+		if (fcb_entry(source, i)) forget(bytes);
 		*problem = "explicit default-FCB metadata access needs field translation";
 		if ((!strcmp(op, "lda") || !strcmp(op, "sta") ||
 		    !strcmp(op, "lhld") || !strcmp(op, "shld")) &&
@@ -99,7 +103,7 @@ fcb_default_plan(const source_program_t *source, const symbol_table_t *symbols,
 			if (!((!strcmp(op, "lda") && value >= 0x7d && value <= 0x7f) ||
 			    (!strcmp(op, "lhld") && value >= 0x7d && value <= 0x7e))) return -1;
 		}
-		if ((!strcmp(stmt->first, "m") || !strcmp(stmt->second, "m")) &&
+		if ((symbol_equal(stmt->first, "m") || symbol_equal(stmt->second, "m")) &&
 		    field(pair_value(bytes, 2), 1)) return -1;
 		if ((!strcmp(op, "ldax") || !strcmp(op, "stax")) && reg >= 0 &&
 		    field(pair_value(bytes, reg), 1)) return -1;

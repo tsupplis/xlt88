@@ -159,23 +159,35 @@ seed_states(const source_program_t *program, resolve_value_t resolve,
 		const statement_t *s = &program->records[i].statement;
 		edges[i] = -1;
 		if (one_of("jmp jz jnz jc jnc jp jm jpe jpo call cz cnz cc cnc cp cm cpe cpo", s->opcode)) {
-			long address = resolve(symbols, s->first);
-			edges[i] = branch_record(program, s->first, resolve, symbols);
+			long address = program->bindings ? program->bindings[i].address : resolve(symbols, s->first);
+			edges[i] = program->bindings ? program->bindings[i].target :
+			    branch_record(program, s->first, resolve, symbols);
 			if (edges[i] >= 0) incoming[edges[i]] = 1;
 			else if (address != 0 && address != 5) indirect = 1;
 		}
 		if (!strcmp(s->opcode, "pchl")) indirect = 1;
-		/* Translate disconnected source blocks conservatively as well. */
-		if (i + 1 < n && !program->records[i + 1].statement.label[0] &&
-		    one_of("jmp ret pchl hlt", s->opcode))
-			states[i + 1] = unknown;
+		/* Start disconnected blocks at the next instruction or entry.
+		 * Comments and constant definitions cannot introduce a path. */
+		if (one_of("jmp ret pchl hlt", s->opcode)) {
+			for (size_t j = i + 1; j < n; ++j) {
+				const statement_t *next = &program->records[j].statement;
+				if (one_of("equ set", next->opcode) ||
+				    (program->bindings && program->bindings[j].transparent)) continue;
+				if (next->label[0] || (program->bindings && program->bindings[j].internal)) break;
+				if (!next->opcode[0]) continue;
+				states[j] = unknown;
+				break;
+			}
+		}
 	}
 	if (n) states[0] = unknown;
 	/* Unreferenced labels are independent entries. Direct calls contribute
 	 * their input states, but return registers are deliberately unknown. */
 	for (size_t i = 0; i < n; ++i) {
 		const statement_t *s = &program->records[i].statement;
-		if (s->label[0] && (indirect || !incoming[i])) states[i] = unknown;
+		if (((s->label[0] && !one_of("equ set", s->opcode)) ||
+		    (program->bindings && program->bindings[i].internal)) &&
+		    (indirect || !incoming[i])) states[i] = unknown;
 	}
 }
 
@@ -254,7 +266,8 @@ recognize_os_sets(const source_program_t *program, resolve_value_t resolve,
 				const char *op = s->opcode;
 				os_state_t out;
 				if (!states[i].reached) continue;
-				out = transfer_state(record, states[i], resolve, symbols, loads[i]);
+				out = program->bindings && program->bindings[i].transparent ? states[i] :
+				    transfer_state(record, states[i], resolve, symbols, loads[i]);
 				if (edges[i] >= 0) changed |= merge_state(&states[edges[i]],
 				    one_of("call cz cnz cc cnc cp cm cpe cpo", op) ? &states[i] : &out);
 				if (!one_of("jmp ret pchl hlt end", op) && i + 1 < n)

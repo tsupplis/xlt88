@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Shared assembly, packaging and execution for emitter regression tests."""
 import os
+import fcntl
+import termios
+from contextlib import contextmanager
 import pty
 import re
 import signal
@@ -62,11 +65,29 @@ def source_case(source, output, dialect='m80'):
     return run, lambda: assemble(output)
 
 
+@contextmanager
+def command_terminal(required):
+    """Make /dev/tty available to legacy tools in the isolated process group."""
+    if not required:
+        yield {}
+        return
+    master, slave = pty.openpty()
+    try:
+        def attach():
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        yield dict(pass_fds=(slave,), preexec_fn=attach)
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def runner(work, target):
     def command(args, execution=False, codes=(0,), input=None, timeout=60):
         # Legacy wrappers spawn emulator/tee children. Bound the whole command
         # group so an assembler timeout does not leave those children running.
-        with subprocess.Popen(args, cwd=work,
+        legacy = args[0] not in (str(exe), os.environ.get('NASM', 'nasm'))
+        with command_terminal(legacy) as terminal, subprocess.Popen(
+                              args, cwd=work, **terminal,
                               env=env if execution else dict(env, EMU2_DOSVER="3.3"),
                               stdin=subprocess.PIPE if input is not None else None,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,

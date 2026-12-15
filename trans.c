@@ -21,6 +21,7 @@
 #include "trans.h"
 #include "osrecog.h"
 #include "flags.h"
+#include "flow.h"
 #include "fcb.h"
 #include "regions.h"
 
@@ -28,10 +29,10 @@ typedef struct translation {
 	const emitter_t *out;
 	FILE *diagnostics;
 	const backend_t *target;
+	bdos_emit_t service;
 	statement_t statement;
 	const symbol_table_t *symbols;
 	const source_program_t *source;
-	unsigned char *boundaries;
 	unsigned long source_line;
 	const source_record_t *record;
 	int errors;
@@ -42,7 +43,9 @@ typedef struct translation {
 	int image_started;
 	long bdos_function;
 	os_values_t bdos_values;
-	int fcb_call, grow_fcb;
+	int fcb_call, grow_fcb, far_read;
+	size_t limit_step;
+	unsigned short live;
 	int auxiliary_dead;
 	int noncarry_dead;
 } translation_t;
@@ -65,32 +68,16 @@ equal_name(const char *left, const char *right)
 }
 
 static long
-number(const char *text)
-{
-	return symbol_number(text);
-}
-
-static const char *
-resolve_alias(translation_t *ctx, const char *text)
-{
-	return symbol_alias(ctx->symbols, text);
-}
-
-static long
 address(translation_t *ctx, const char *text)
 {
 	return symbol_value(ctx->symbols, text);
 }
 
-static int
-is_label(const char *text)
+static long
+source_value(translation_t *ctx)
 {
-	if (!isalpha((unsigned char)*text) && *text != '_' && *text != '.')
-		return 0;
-	for (++text; *text; ++text)
-		if (!isalnum((unsigned char)*text) && strchr("_.$?@#", *text) == NULL)
-			return 0;
-	return 1;
+	long result, pc = ctx->symbols->addresses[ctx->source_line - 1];
+	return symbols_eval(ctx->symbols, ctx->statement.first, pc, &result) ? result : -1;
 }
 
 /* Resolve source names before the emitter applies assembler syntax. */
@@ -148,6 +135,14 @@ register_operand(const char *name, int wide)
 		if (letter == 'm') return operand(operand_byte_memory, "bx");
 	}
 	return operand(operand_memory, name);
+}
+
+static operand_t
+read_operand(translation_t *ctx, const char *name)
+{
+	operand_t op = register_operand(name, 0);
+	if (op.kind == operand_byte_memory) op.use_es = ctx->far_read;
+	return op;
 }
 
 static void
@@ -226,7 +221,7 @@ rlc(translation_t *ctx)
 }
 
 static void
-dad(translation_t *ctx)
+add_pair(translation_t *ctx)
 {
 	if (ctx->noncarry_dead) {
 		instruction(ctx->out, "add", reg("bx"), register_operand(ctx->statement.first, 1));
@@ -244,11 +239,31 @@ dad(translation_t *ctx)
 }
 
 static void
+dad(translation_t *ctx)
+{
+	add_pair(ctx);
+	if (ctx->source_line == ctx->limit_step) {
+		/* If the trial endpoint exceeds FFFFh, force the following
+		 * unsigned comparison past the decremented memory limit.
+		 * MOV and JNC leave the flags from DAD intact. */
+		int done = ctx->label_number++;
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "jnc", operand(operand_internal_label, NULL), value(operand_immediate, done));
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "mov", reg("bx"), value(operand_immediate, 65535));
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		emit(ctx->out, output_internal_definition, NULL, value(operand_immediate, done), no_operand);
+	}
+}
+
+static void
 ldax(translation_t *ctx)
 {
 	instruction(ctx->out, "mov", reg("si"), register_operand(ctx->statement.first, 1));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "mov", reg("al"), operand(operand_memory, "si"));
+	operand_t memory = operand(operand_memory, "si");
+	memory.use_es = ctx->far_read;
+	instruction(ctx->out, "mov", reg("al"), memory);
 }
 
 static void
@@ -297,8 +312,10 @@ daa(translation_t *ctx)
 {
 	const int label = ctx->label_number++;
 
-	instruction(ctx->out, "push", reg("dx"), no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	if (ctx->live & reg_de) {
+		instruction(ctx->out, "push", reg("dx"), no_operand);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	}
 	instruction(ctx->out, "mov", reg("dl"), reg("al"));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "lahf", no_operand, no_operand);
@@ -354,14 +371,18 @@ daa(translation_t *ctx)
 	instruction(ctx->out, "or", reg("ah"), reg("dh"));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "sahf", no_operand, no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "pop", reg("dx"), no_operand);
+	if (ctx->live & reg_de) {
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "pop", reg("dx"), no_operand);
+	}
 }
 
 static void
 lhld(translation_t *ctx)
 {
 	operand_t memory = expr(ctx, ctx->statement.first);
+	if (ctx->target->memory_limit && source_value(ctx) == ctx->target->memory_limit)
+		ctx->limit_step = flow_limit_step(ctx->source, ctx->source_line - 1, symbol_number);
 	memory.kind = operand_memory;
 	instruction(ctx->out, "mov", reg("bx"), memory);
 }
@@ -403,7 +424,7 @@ cmc(translation_t *ctx)
 static void
 mov(translation_t *ctx)
 {
-	instruction(ctx->out, "mov", register_operand(ctx->statement.first, 0), register_operand(ctx->statement.second, 0));
+	instruction(ctx->out, "mov", register_operand(ctx->statement.first, 0), read_operand(ctx, ctx->statement.second));
 }
 
 static void
@@ -415,26 +436,26 @@ hlt(translation_t *ctx)
 static void
 add(translation_t *ctx)
 {
-	instruction(ctx->out, "add", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "add", reg("al"), read_operand(ctx, ctx->statement.first));
 }
 
 static void
 adc(translation_t *ctx)
 {
-	instruction(ctx->out, "adc", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "adc", reg("al"), read_operand(ctx, ctx->statement.first));
 }
 
 static void
 sub(translation_t *ctx)
 {
-	instruction(ctx->out, "sub", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "sub", reg("al"), read_operand(ctx, ctx->statement.first));
 	invert_auxiliary_carry(ctx);
 }
 
 static void
 sbb(translation_t *ctx)
 {
-	instruction(ctx->out, "sbb", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "sbb", reg("al"), read_operand(ctx, ctx->statement.first));
 	invert_auxiliary_carry(ctx);
 }
 
@@ -460,8 +481,10 @@ emit_8080_and(translation_t *ctx, operand_t operand)
 			return;
 		}
 	}
-	instruction(ctx->out, "push", reg("dx"), no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	if (ctx->live & reg_e) {
+		instruction(ctx->out, "push", reg("dx"), no_operand);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	}
 	instruction(ctx->out, "mov", reg("ah"), operand);
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "mov", reg("dl"), reg("al"));
@@ -481,32 +504,34 @@ emit_8080_and(translation_t *ctx, operand_t operand)
 	instruction(ctx->out, "or", reg("ah"), reg("dl"));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "sahf", no_operand, no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "pop", reg("dx"), no_operand);
+	if (ctx->live & reg_e) {
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "pop", reg("dx"), no_operand);
+	}
 }
 
 static void
 ana(translation_t *ctx)
 {
-	emit_8080_and(ctx, register_operand(ctx->statement.first, 0));
+	emit_8080_and(ctx, read_operand(ctx, ctx->statement.first));
 }
 
 static void
 xra(translation_t *ctx)
 {
-	instruction(ctx->out, "xor", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "xor", reg("al"), read_operand(ctx, ctx->statement.first));
 }
 
 static void
 ora(translation_t *ctx)
 {
-	instruction(ctx->out, "or", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "or", reg("al"), read_operand(ctx, ctx->statement.first));
 }
 
 static void
 cmp(translation_t *ctx)
 {
-	instruction(ctx->out, "cmp", reg("al"), register_operand(ctx->statement.first, 0));
+	instruction(ctx->out, "cmp", reg("al"), read_operand(ctx, ctx->statement.first));
 	invert_auxiliary_carry(ctx);
 }
 
@@ -515,22 +540,29 @@ push(translation_t *ctx)
 {
 	if (equal_name(ctx->statement.first, "psw")) {
 		instruction(ctx->out, "lahf", no_operand, no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		instruction(ctx->out, "xchg", reg("al"), reg("ah"));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		instruction(ctx->out, "push", reg("ax"), no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		instruction(ctx->out, "xchg", reg("al"), reg("ah"));
+		if (ctx->live & reg_a) {
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			instruction(ctx->out, "xchg", reg("al"), reg("ah"));
+		}
 	} else {
 		instruction(ctx->out, "push", register_operand(ctx->statement.first, 1), no_operand);
 	}
 }
 
 static void
-newlab(translation_t *ctx)
+conditional(translation_t *ctx, const char *inverse, void (*body)(translation_t *))
 {
+	/* A conditional BDOS dispatch may allocate more labels inside body. */
+	int skip = ctx->label_number++;
+	instruction(ctx->out, inverse, operand(operand_internal_label, NULL), value(operand_immediate, skip));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	emit(ctx->out, output_internal_definition, NULL, value(operand_immediate, ctx->label_number++), no_operand);
+	body(ctx);
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	emit(ctx->out, output_internal_definition, NULL, value(operand_immediate, skip), no_operand);
 }
 
 static void
@@ -542,7 +574,7 @@ adi(translation_t *ctx)
 static void
 rst(translation_t *ctx)
 {
-	if (address(ctx, ctx->statement.first) == 0)
+	if (!ctx->statement.second[0] && source_value(ctx) == 0)
 		ctx->target->exit_program(ctx->out);
 	else
 		diagnose(ctx, "unsupported 8080 restart vector: ", ctx->statement.first);
@@ -557,30 +589,152 @@ ret(translation_t *ctx)
 static void
 rz(translation_t *ctx)
 {
-	instruction(ctx->out, "jnz", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnz", ret);
 }
 
-static long
-source_boundary(translation_t *ctx, const char *text)
+static int
+instruction_boundary(const char *op, long size)
 {
-	long offset, result = -1;
-	size_t i;
-	long location = ctx->source_line && ctx->source_line <= ctx->symbols->address_count ?
-	    ctx->symbols->addresses[ctx->source_line - 1] : -1;
-	if (!symbols_eval(ctx->symbols, text, location, &offset) || offset < 0 || offset > 65535) return -1;
-	for (i = 0; i < ctx->source->count; ++i) {
-		const char *op = ctx->source->records[i].statement.opcode;
-		if (!strcmp(op, "end")) break;
-		if (ctx->symbols->addresses[i] != offset || !*op ||
-		    !strcmp(op, "equ") || !strcmp(op, "org") || !strcmp(op, "align") ||
-		    !strcmp(op, "db") || !strcmp(op, "dw") || !strcmp(op, "ds")) continue;
-		if (result >= 0) return -1; /* Overlaid code is ambiguous. */
-		result = (long)i;
+	return size > 0 && strcmp(op, "align") && strcmp(op, "db") &&
+	    strcmp(op, "dw") && strcmp(op, "ds");
+}
+
+/* Preserve the selected spelling even for several labels on one instruction.
+ * The instruction itself can be known despite an earlier unknown data size. */
+static int
+named_instruction(const source_program_t *source, const symbol_table_t *symbols, size_t index)
+{
+	for (size_t i = index; i < source->count; ++i) {
+		const statement_t *item = &source->records[i].statement;
+		if (!strcmp(item->opcode, "end") || !strcmp(item->opcode, "org")) break;
+		long size = source_size(item, symbols, symbols->addresses[i]);
+		if (size) return instruction_boundary(item->opcode, size);
 	}
-	return result;
+	return 0;
+}
+
+/* A value derived from a code address can create an entry that is absent
+ * from the direct graph (for instance a DW vector or a synthetic return).
+ * EQU definitions are scanned in their own right, including alias chains. */
+static int
+code_value(const source_program_t *source, const symbol_table_t *symbols,
+    const expr_t *tree, size_t index)
+{
+	if (!tree) return 0;
+	if (tree->kind == expr_location)
+		return named_instruction(source, symbols, index);
+	if (tree->kind == expr_symbol) {
+		const symbol_t *symbol = symbol_find(symbols, tree->text);
+		return symbol && !symbol->is_equ && named_instruction(source, symbols, symbol->line - 1);
+	}
+	return code_value(source, symbols, tree->left, index) ||
+	    code_value(source, symbols, tree->right, index);
+}
+
+static int
+exposes_code(const source_program_t *source, const symbol_table_t *symbols, size_t i)
+{
+	const statement_t *stmt = &source->records[i].statement;
+	const char *op = stmt->opcode, *error;
+	const char *text = stmt->second[0] ? stmt->second : stmt->first;
+	if (!*text || !strcmp(op, "mov") || !strcmp(op, "push") || !strcmp(op, "pop")) return 0;
+	expr_t *tree = expr_parse(text, NULL, NULL, !strcmp(op, "dw") || !strcmp(op, "db"), &error);
+	int exposed = !tree || code_value(source, symbols, tree, i);
+	expr_destroy(tree);
+	return exposed;
+}
+
+/* A zero-width source ALIGN can grow after translation. Keep every alias
+ * of the instruction at the aligned address, including indirect pointers.
+ * Consecutive power-of-two alignments require only the largest boundary. */
+static void
+bind_code_alignment(const source_program_t *source, const symbol_table_t *symbols,
+    source_binding_t *bindings, size_t i)
+{
+	const statement_t *s = &source->records[i].statement;
+	long alignment;
+	if (!named_instruction(source, symbols, i) ||
+	    !symbols_eval(symbols, s->first, symbols->addresses[i], &alignment)) return;
+	bindings[i].transparent = 1;
+	while (i) {
+		const statement_t *prev = &source->records[i - 1].statement;
+		if (!strcmp(prev->opcode, "ds") &&
+		    source_size(prev, symbols, symbols->addresses[i - 1]) == 0)
+			bindings[i - 1].transparent = 1;
+		if (*prev->opcode && strcmp(prev->opcode, "equ") && !bindings[i - 1].transparent) break;
+		--i;
+	}
+	if (alignment > bindings[i].code_alignment) bindings[i].code_alignment = (int)alignment;
+}
+
+/* Bind once in the original address space. The same records drive code
+ * emission, incoming selector facts, flag liveness and address proofs. */
+static void
+bind_transfer(const source_program_t *source, const symbol_table_t *symbols,
+    source_binding_t *bindings, size_t index)
+{
+	const statement_t *stmt = &source->records[index].statement;
+	const char *alias = symbol_alias(symbols, stmt->first);
+	const symbol_t *label = alias ? symbol_find(symbols, alias) : NULL;
+	source_binding_t *b = &bindings[index];
+	long offset, bound = -1, last = 0xff;
+	int numeric = alias && symbol_number(alias) >= 0;
+
+	if (stmt->second[0]) {
+		b->problem = "unsupported transfer target expression: ";
+		return;
+	}
+	if (label && !label->is_equ) {
+		b->target = (long)label->line - 1;
+		b->address = label->source_address;
+		if (!named_instruction(source, symbols, b->target))
+			b->problem = "transfer target is not an instruction boundary: ";
+		return;
+	}
+	if (!symbols_eval(symbols, stmt->first, symbols->addresses[index], &offset) || offset < 0) {
+		b->problem = "undefined or invalid transfer target: ";
+		return;
+	}
+	b->address = offset;
+	if (offset == 0 || offset == 5) return;
+	if (offset > 65535) {
+		b->problem = "transfer target exceeds a 16-bit address: ";
+		return;
+	}
+	for (size_t i = 0; i < source->count; ++i) {
+		const statement_t *item = &source->records[i].statement;
+		const char *op = item->opcode;
+		long pc = symbols->addresses[i], size;
+		if (!strcmp(op, "end")) break;
+		if (pc < 0 || !*op || !strcmp(op, "equ") || !strcmp(op, "org")) continue;
+		size = source_size(item, symbols, pc);
+		if (pc + size > last) last = pc + size;
+		if (pc != offset || !instruction_boundary(op, size)) continue;
+		if (bound >= 0) {
+			b->problem = "ambiguous transfer target: ";
+			return;
+		}
+		bound = (long)i;
+	}
+	if (numeric) {
+		for (size_t i = 0; i < symbols->count; ++i) {
+			const symbol_t *item = &symbols->items[i];
+			if (item->is_equ || item->source_address != offset) continue;
+			if (label) {
+				b->problem = "numeric transfer matches multiple labels; use a source name: ";
+				return;
+			}
+			label = item;
+		}
+	}
+	if (bound < 0) {
+		/* Preserve literal external monitor calls outside the image. */
+		if (!numeric || label || (offset >= 0x100 && offset <= last))
+			b->problem = "transfer target is not an instruction boundary: ";
+		return;
+	}
+	b->target = label ? (long)label->line - 1 : bound;
+	if (!source->records[b->target].statement.label[0]) bindings[b->target].internal = 1;
 }
 
 static void
@@ -610,19 +764,22 @@ native_service(translation_t *ctx, long function)
 	}
 	result = ctx->fcb_call && ctx->target->file_call ?
 	    ctx->target->file_call(ctx->out, function, ctx->source_line) :
-	    ctx->target->bdos(ctx->out, function, ctx->source_line);
+	    ctx->service(ctx->out, function, ctx->source_line);
 	if (!result && ctx->target->native_bdos) {
 		native_fallback(ctx);
 	} else if (!result) {
 		fprintf(ctx->diagnostics, "xlt88:%lu: BDOS function %ld needs a native port for %s\n",
 		    ctx->source_line, function, ctx->target->name);
 		diagnose(ctx, "cannot translate BDOS transfer: ", ctx->statement.first);
+	} else if (result == bdos_name_result) {
+		source_report(ctx->diagnostics, ctx->record,
+		    "DOS directory search returns a name and first-extent count in DMA slot 0, without further extents or allocation metadata");
 	} else if (result == bdos_buffered_result) {
 		source_report(ctx->diagnostics, ctx->record,
 		    "DOS buffered input: native editing/CR completion; capacities 0..254 supported; 255 reports an error and exits");
 	} else if (result == bdos_far_result) {
 		char message[256];
-		snprintf(message, sizeof(message), "BDOS %ld returns native ES:BX; manual port review required for pointer consumers (segment overrides are not inferred)", function);
+		snprintf(message, sizeof(message), "BDOS %ld returns native ES:BX; manual port review required for pointer consumers (only proven indirect reads use ES)", function);
 		source_report(ctx->diagnostics, ctx->record, message);
 		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		emit(ctx->out, output_comment, message, no_operand, no_operand);
@@ -682,30 +839,32 @@ service_dispatch(translation_t *ctx)
 	int done;
 	if (shared_dispatch(ctx)) return;
 	done = ctx->label_number++;
+	/* A mismatch only reaches another comparison or the fallback.
+	 * Keep one saved image until a body actually takes control. */
+	instruction(ctx->out, "pushf", no_operand, no_operand);
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	for (int k = 0; k < ctx->bdos_values.count; ++k) {
 		int next = ctx->label_number++;
 		int last = k + 1 == ctx->bdos_values.count && !ctx->bdos_values.guarded;
 		if (!last) {
-			instruction(ctx->out, "pushf", no_operand, no_operand);
-			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 			instruction(ctx->out, "cmp", operand(operand_register, "cl"), value(operand_immediate, ctx->bdos_values.values[k]));
 			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 			instruction(ctx->out, "jne", operand(operand_internal_label, "svc"), value(operand_immediate, next));
 			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-			instruction(ctx->out, "popf", no_operand, no_operand);
-			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		}
+		instruction(ctx->out, "popf", no_operand, no_operand);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		native_service(ctx, ctx->bdos_values.values[k]);
 		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		if (!last) {
 			instruction(ctx->out, "jmp", operand(operand_internal_label, "svc"), value(operand_immediate, done));
 			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 			emit(ctx->out, output_internal_definition, "svc", value(operand_immediate, next), no_operand);
-			instruction(ctx->out, "popf", no_operand, no_operand);
-			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		}
 	}
 	if (ctx->bdos_values.guarded) {
+		instruction(ctx->out, "popf", no_operand, no_operand);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 		if (ctx->target->native_bdos) native_fallback(ctx);
 		else {
 			fprintf(ctx->diagnostics, "xlt88:%lu: memory-loaded BDOS selector checked at runtime; unmatched values terminate the program\n", ctx->source_line);
@@ -719,28 +878,20 @@ service_dispatch(translation_t *ctx)
 static void
 transfer(translation_t *ctx, int tail)
 {
-	const char *destination = resolve_alias(ctx, ctx->statement.first);
-	long offset = destination != NULL ? number(destination) : -1;
-	long service;
-
-	/* EQU arithmetic may name a native entry, e.g. BDOS EQU 5+BASE.
-	 * Other expressions still require an original instruction boundary. */
-	if (offset < 0 && symbols_eval(ctx->symbols, ctx->statement.first, -1, &service) &&
-	    (service == 0 || service == 5)) offset = service;
-
-	if (!ctx->statement.second[0] && (destination == NULL || (offset < 0 && !is_label(destination)))) {
-		long bound = source_boundary(ctx, ctx->statement.first);
-		if (bound >= 0) {
-			instruction(ctx->out, tail ? "jmp" : "call", operand(operand_internal_label, "src"), value(operand_immediate, bound));
-			return;
-		}
-	}
-	if (ctx->statement.second[0] || destination == NULL || (offset < 0 && !is_label(destination))) {
-		diagnose(ctx, "unsupported transfer target expression: ", ctx->statement.first);
+	const source_binding_t *binding = &ctx->source->bindings[ctx->source_line - 1];
+	long offset = binding->address;
+	if (binding->problem) {
+		diagnose(ctx, binding->problem, ctx->statement.first);
 		return;
 	}
-	if (offset > 0xffff) {
-		diagnose(ctx, "transfer target exceeds a 16-bit address: ", ctx->statement.first);
+	if (binding->target >= 0) {
+		const char *name = ctx->source->records[binding->target].statement.label;
+		if (*name)
+			instruction(ctx->out, tail ? "jmp" : "call",
+			    operand(operand_branch, symbol_find(ctx->symbols, name)->preferred), no_operand);
+		else
+			instruction(ctx->out, tail ? "jmp" : "call", operand(operand_internal_label, "src"),
+			    value(operand_immediate, binding->target));
 		return;
 	}
 
@@ -765,30 +916,7 @@ transfer(translation_t *ctx, int tail)
 		}
 		break;
 	default:
-		if (offset >= 0) {
-			const symbol_t *binding = NULL;
-			size_t i;
-			int ambiguous = 0;
-			for (i = 0; i < ctx->symbols->count; ++i) {
-				const symbol_t *item = &ctx->symbols->items[i];
-				if (!item->is_equ && item->source_address == offset) {
-					if (binding) ambiguous = 1;
-					binding = item;
-				}
-			}
-			if (ambiguous) {
-				diagnose(ctx, "numeric transfer matches multiple labels; use a source name: ", ctx->statement.first);
-				return;
-			}
-			instruction(ctx->out, tail ? "jmp" : "call", binding ?
-			    operand(operand_branch, binding->preferred) : value(operand_branch, offset), no_operand);
-		}
-		else {
-			int is_equ;
-			const char *name = canonical_name(ctx, destination, &is_equ, NULL);
-			instruction(ctx->out, tail ? "jmp" : "call",
-			    operand(operand_branch, name != NULL ? name : destination), no_operand);
-		}
+		instruction(ctx->out, tail ? "jmp" : "call", value(operand_branch, offset), no_operand);
 		break;
 	}
 }
@@ -808,10 +936,7 @@ jmp(translation_t *ctx)
 static void
 rnz(translation_t *ctx)
 {
-	instruction(ctx->out, "jz", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jz", ret);
 }
 
 static void
@@ -819,10 +944,14 @@ pop(translation_t *ctx)
 {
 	if (equal_name(ctx->statement.first, "psw")) {
 		instruction(ctx->out, "pop", reg("ax"), no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		instruction(ctx->out, "xchg", reg("al"), reg("ah"));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		instruction(ctx->out, "sahf", no_operand, no_operand);
+		if (ctx->live & (reg_a | flag_all)) {
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			instruction(ctx->out, "xchg", reg("al"), reg("ah"));
+		}
+		if (ctx->live & flag_all) {
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			instruction(ctx->out, "sahf", no_operand, no_operand);
+		}
 	} else {
 		instruction(ctx->out, "pop", register_operand(ctx->statement.first, 1), no_operand);
 	}
@@ -831,37 +960,25 @@ pop(translation_t *ctx)
 static void
 jnz(translation_t *ctx)
 {
-	instruction(ctx->out, "jz", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jz", jmp);
 }
 
 static void
 cnz(translation_t *ctx)
 {
-	instruction(ctx->out, "jz", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jz", call);
 }
 
 static void
 jz(translation_t *ctx)
 {
-	instruction(ctx->out, "jnz", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnz", jmp);
 }
 
 static void
 cz(translation_t *ctx)
 {
-	instruction(ctx->out, "jnz", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnz", call);
 }
 
 static void
@@ -873,19 +990,13 @@ aci(translation_t *ctx)
 static void
 rnc(translation_t *ctx)
 {
-	instruction(ctx->out, "jnae", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnae", ret);
 }
 
 static void
 jnc(translation_t *ctx)
 {
-	instruction(ctx->out, "jnae", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnae", jmp);
 }
 
 static void
@@ -897,10 +1008,7 @@ out(translation_t *ctx)
 static void
 cnc(translation_t *ctx)
 {
-	instruction(ctx->out, "jnae", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnae", call);
 }
 
 static void
@@ -919,28 +1027,19 @@ in(translation_t *ctx)
 static void
 rc(translation_t *ctx)
 {
-	instruction(ctx->out, "jnb", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnb", ret);
 }
 
 static void
 jc(translation_t *ctx)
 {
-	instruction(ctx->out, "jnb", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnb", jmp);
 }
 
 static void
 cc(translation_t *ctx)
 {
-	instruction(ctx->out, "jnb", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnb", call);
 }
 
 static void
@@ -953,19 +1052,13 @@ sbi(translation_t *ctx)
 static void
 rpo(translation_t *ctx)
 {
-	instruction(ctx->out, "jp", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jp", ret);
 }
 
 static void
 jpo(translation_t *ctx)
 {
-	instruction(ctx->out, "jp", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jp", jmp);
 }
 
 static void
@@ -981,10 +1074,7 @@ xthl(translation_t *ctx)
 static void
 cpo(translation_t *ctx)
 {
-	instruction(ctx->out, "jp", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jp", call);
 }
 
 static void
@@ -996,10 +1086,7 @@ ani(translation_t *ctx)
 static void
 rpe(translation_t *ctx)
 {
-	instruction(ctx->out, "jnp", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnp", ret);
 }
 
 static void
@@ -1011,10 +1098,7 @@ pchl(translation_t *ctx)
 static void
 jpe(translation_t *ctx)
 {
-	instruction(ctx->out, "jnp", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnp", jmp);
 }
 
 static void
@@ -1026,10 +1110,7 @@ xchg(translation_t *ctx)
 static void
 cpe(translation_t *ctx)
 {
-	instruction(ctx->out, "jnp", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jnp", call);
 }
 
 static void
@@ -1041,19 +1122,13 @@ xri(translation_t *ctx)
 static void
 rp(translation_t *ctx)
 {
-	instruction(ctx->out, "js", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "js", ret);
 }
 
 static void
 jp(translation_t *ctx)
 {
-	instruction(ctx->out, "js", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "js", jmp);
 }
 
 static void
@@ -1065,10 +1140,7 @@ di(translation_t *ctx)
 static void
 cp(translation_t *ctx)
 {
-	instruction(ctx->out, "js", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "js", call);
 }
 
 static void
@@ -1080,10 +1152,7 @@ ori(translation_t *ctx)
 static void
 rm(translation_t *ctx)
 {
-	instruction(ctx->out, "jns", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	ret(ctx);
-	newlab(ctx);
+	conditional(ctx, "jns", ret);
 }
 
 static void
@@ -1097,10 +1166,7 @@ sphl(translation_t *ctx)
 static void
 jm(translation_t *ctx)
 {
-	instruction(ctx->out, "jns", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	jmp(ctx);
-	newlab(ctx);
+	conditional(ctx, "jns", jmp);
 }
 
 static void
@@ -1112,10 +1178,7 @@ ei(translation_t *ctx)
 static void
 cm(translation_t *ctx)
 {
-	instruction(ctx->out, "jns", operand(operand_internal_label, NULL), value(operand_immediate, ctx->label_number));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	call(ctx);
-	newlab(ctx);
+	conditional(ctx, "jns", call);
 }
 
 static void
@@ -1299,11 +1362,11 @@ translate(translation_t *ctx)
 
 	/* Alignment is explicit and precedes the following data label. */
 	if (!strcmp(ctx->statement.opcode, "align")) {
-		alignment = address(ctx, ctx->statement.first);
+		alignment = source_value(ctx);
 		if (ctx->statement.label[0] || ctx->statement.second[0] || alignment < 1 || alignment > 256 ||
 		    (alignment & (alignment - 1)) != 0)
 			diagnose(ctx, "ALIGN requires an unlabelled power of two (1–256): ", ctx->statement.first);
-		else {
+		else if (!ctx->source->bindings[ctx->source_line - 1].transparent) {
 			emit(ctx->out, output_alignment, NULL, value(operand_immediate, alignment), no_operand);
 			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 			ctx->image_started = 1;
@@ -1358,28 +1421,24 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	size_t i;
 	long *functions = NULL;
 	os_values_t *sets = NULL;
-	unsigned char *flags_live = NULL;
+	unsigned short *live = NULL;
+	unsigned char *far_reads = NULL;
 	fcb_plan_t fcbs = {0};
 	region_plan_t regions = {0};
 
-	ctx->boundaries = calloc(program->count ? program->count : 1, 1);
-	if (!ctx->boundaries) { diagnose(ctx, "cannot allocate boundary bindings", ""); goto cleanup; }
+	source_program_t view = *program;
+	source_binding_t *bindings = calloc(program->count ? program->count : 1, sizeof(*bindings));
+	if (!bindings) { diagnose(ctx, "cannot allocate boundary bindings", ""); goto cleanup; }
 	for (i = 0; i < program->count; ++i) {
 		const statement_t *stmt = &program->records[i].statement;
-		const char *op = stmt->opcode;
-		if (!strcmp(op, "end")) break;
-		if (*op == 'j' || !strcmp(op, "call") || !strcmp(op, "cnz") || !strcmp(op, "cz") ||
-		    !strcmp(op, "cnc") || !strcmp(op, "cc") || !strcmp(op, "cpo") || !strcmp(op, "cpe") || !strcmp(op, "cp") || !strcmp(op, "cm")) {
-			long bound;
-			const char *alias = resolve_alias(ctx, stmt->first);
-			if (alias && (number(alias) >= 0 || is_label(alias))) continue;
-			ctx->source_line = i + 1;
-			bound = source_boundary(ctx, stmt->first);
-			if (bound >= 0) ctx->boundaries[bound] = 1;
-		}
+		bindings[i].address = bindings[i].target = -1;
+		if (flow_transfer(stmt)) bind_transfer(program, symbols, bindings, i);
+		else if (!strcmp(stmt->opcode, "align")) bind_code_alignment(program, symbols, bindings, i);
+		else bindings[i].code_value = exposes_code(program, symbols, i);
 	}
-	ctx->source_line = 0;
-	if (!flags_live_plan(program, &flags_live)) {
+	view.bindings = bindings;
+	ctx->source = program = &view;
+	if (!live_plan(program, &live)) {
 		diagnose(ctx, "cannot allocate flag analysis", "");
 		goto cleanup;
 	}
@@ -1390,7 +1449,11 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	}
 	for (i = 0; i < program->count; ++i)
 		functions[i] = sets[i].count == 1 && !sets[i].guarded ? sets[i].values[0] : -1;
-	if (backend->file_call && !fcb_analyze(program, symbols, functions, &fcbs, diagnostics)) {
+	if (backend->far_result && !flow_far_reads(program, functions, backend->far_result, &far_reads)) {
+		diagnose(ctx, "cannot allocate far pointer analysis", "");
+		goto cleanup;
+	}
+	if (backend->file_call && !fcb_analyze_sets(program, symbols, functions, sets, &fcbs, diagnostics)) {
 		++ctx->errors;
 		goto cleanup;
 	}
@@ -1400,15 +1463,33 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	}
 	ctx->regions_sorted = regions.reordered;
 	emit(ctx->out, output_header, backend->name, no_operand, no_operand);
+	ctx->service = backend->bdos;
+	if (backend->prepare) {
+		unsigned char used[256] = {0};
+		for (i = 0; i < program->count; ++i) {
+			if (!strcmp(program->records[i].statement.opcode, "end")) break;
+			if (bindings[i].address != 5 || bindings[i].target >= 0) continue;
+			for (unsigned j = 0; j < sets[i].count; ++j) used[sets[i].values[j]] = 1;
+		}
+		ctx->service = backend->prepare(ctx->out, used);
+	}
 	for (size_t position = 0; position < regions.count; ++position) {
 		i = regions.order[position];
 		const source_record_t *record = &program->records[i];
 		ctx->source_line = record->line;
 		ctx->record = record;
 		ctx->statement = record->statement;
-		if (ctx->boundaries[i]) emit(ctx->out, output_internal_definition, "src", value(operand_immediate, i), no_operand);
-		ctx->auxiliary_dead = !(flags_live[i] & flag_auxiliary);
-		ctx->noncarry_dead = !(flags_live[i] & ~flag_carry);
+		if (bindings[i].code_alignment > 1) {
+			/* Sequential execution may cross target-only padding. */
+			emit(ctx->out, output_alignment, NULL, value(operand_immediate, bindings[i].code_alignment),
+			    value(operand_immediate, 0x90));
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		}
+		if (bindings[i].internal) emit(ctx->out, output_internal_definition, "src", value(operand_immediate, i), no_operand);
+		ctx->live = live[i];
+		ctx->auxiliary_dead = !(ctx->live & flag_auxiliary);
+		ctx->noncarry_dead = !(ctx->live & (flag_all & ~flag_carry));
+		ctx->far_read = far_reads && far_reads[i];
 		ctx->bdos_function = functions[i];
 		ctx->bdos_values = sets[i];
 		ctx->fcb_call = fcbs.calls && fcbs.calls[i];
@@ -1425,8 +1506,9 @@ cleanup:
 	fcb_destroy(&fcbs);
 	free(functions);
 	free(sets);
-	free(flags_live);
-	free(ctx->boundaries);
+	free(live);
+	free(far_reads);
+	free(bindings);
 	return ctx->errors != 0;
 }
 

@@ -180,7 +180,173 @@ file_call(const emitter_t *out, long function, unsigned long site)
 	return 1;
 }
 
+/* DOS 1 has no get-DTA service. Programs using search keep a private
+ * DMA offset, status, native search FCB and DTA. The caller may change
+ * DMA or reuse the original pattern between Search First and Search Next. */
+enum { find_fcb = 3, find_dta = find_fcb + 36 };
+
+static const char *
+literal_name(void *context, const char *name, int *is_equ, size_t *id)
+{
+	(void)context;
+	*is_equ = 0;
+	*id = 0;
+	return name;
+}
+
+static void
+step(const emitter_t *out, const char *op, operand_t a, operand_t b)
+{
+	instruction(out, op, a, b);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+}
+
+#define reg(name) operand(operand_register, name)
+#define mem(name) operand(operand_memory, name)
+#define imm(n) value(operand_immediate, n)
+
+static void
+copy_bytes(const emitter_t *out, const char *label, int length, int clear)
+{
+	step(out, "mov", reg("cx"), imm(length));
+	if (clear) step(out, "xor", reg("al"), reg("al"));
+	file_label(out, label, 0);
+	if (!clear) {
+		step(out, "mov", reg("al"), mem("si"));
+		step(out, "and", reg("al"), imm(127));
+		step(out, "inc", reg("si"), no_operand);
+	}
+	step(out, "mov", mem("di"), reg("al"));
+	step(out, "inc", reg("di"), no_operand);
+	step(out, "dec", reg("cx"), no_operand);
+	file_branch(out, "jnz", label, 0);
+}
+
+static int
+search_bdos(const emitter_t *out, long function, unsigned long site)
+{
+	if (function == 17 || function == 18) {
+		file_branch(out, "call", "find", 0);
+		return bdos_name_result;
+	}
+	if (function == 26 || function == 13) {
+		file_branch(out, "call", "findbase", 0);
+		if (function == 26) step(out, "mov", mem("si"), reg("dx"));
+		else {
+			step(out, "mov", reg("ax"), imm(128));
+			step(out, "mov", mem("si"), reg("ax"));
+			step(out, "add", reg("si"), imm(2));
+			step(out, "mov", operand(operand_byte_memory, "si"), imm(255));
+		}
+	}
+	return bdos(out, function, site);
+}
+
+static bdos_emit_t
+prepare(const emitter_t *out, const unsigned char used[256])
+{
+	operand_t initial = { .kind = operand_expression, .text = "128,0,255", .resolve = literal_name };
+	operand_t space = { .kind = operand_expression, .text = "164", .resolve = literal_name };
+	if (!used[17] && !used[18]) return bdos;
+	file_branch(out, "jmp", "findend", 0);
+	/* CALL/POP obtains a relocatable DS offset in every output dialect. */
+	file_label(out, "findbase", 0);
+	file_branch(out, "call", "finddata", 0);
+	emit(out, output_data_bytes, NULL, initial, no_operand);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+	emit(out, output_reserve_bytes, NULL, space, no_operand);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+	file_label(out, "finddata", 0);
+	step(out, "pop", reg("si"), no_operand);
+	step(out, "ret", no_operand, no_operand);
+
+	file_label(out, "find", 0);
+	step(out, "push", reg("dx"), no_operand);
+	step(out, "push", reg("cx"), no_operand);
+	file_branch(out, "call", "findbase", 0);
+	step(out, "add", reg("si"), imm(2));
+	step(out, "cmp", reg("cl"), imm(18));
+	file_branch(out, "jne", "findnew", 0);
+	step(out, "mov", reg("al"), mem("si"));
+	step(out, "or", reg("al"), reg("al"));
+	file_branch(out, "jz", "findrun", 0);
+	step(out, "mov", reg("bl"), reg("al"));
+	file_branch(out, "jmp", "findret", 0);
+
+	file_label(out, "findnew", 0);
+	step(out, "mov", reg("di"), reg("si"));
+	step(out, "inc", reg("di"), no_operand);
+	step(out, "mov", reg("si"), reg("dx"));
+	/* Reject CP/M's special all-users drive and extended DOS FCBs. */
+	step(out, "mov", reg("al"), mem("si"));
+	step(out, "cmp", reg("al"), imm(26));
+	file_branch(out, "jbe", "findcopy", 0);
+	step(out, "mov", reg("al"), imm(255));
+	step(out, "dec", reg("di"), no_operand);
+	step(out, "mov", mem("di"), reg("al"));
+	step(out, "mov", reg("bl"), reg("al"));
+	file_branch(out, "jmp", "findret", 0);
+	file_label(out, "findcopy", 0);
+	copy_bytes(out, "findpat", 12, 0);
+	copy_bytes(out, "findzero", 24, 1);
+	step(out, "mov", reg("cl"), imm(17));
+
+	file_label(out, "findrun", 0);
+	file_branch(out, "call", "findbase", 0);
+	step(out, "mov", reg("dx"), reg("si"));
+	step(out, "add", reg("dx"), imm(find_dta));
+	file_int(out, 26);
+	step(out, "mov", reg("dx"), reg("si"));
+	step(out, "add", reg("dx"), imm(find_fcb));
+	step(out, "mov", reg("ah"), reg("cl"));
+	step(out, "int", value(operand_interrupt, 0x21), no_operand);
+	step(out, "push", reg("ax"), no_operand);
+	step(out, "mov", reg("dx"), mem("si"));
+	file_int(out, 26);
+	step(out, "pop", reg("ax"), no_operand);
+	step(out, "mov", reg("di"), mem("si"));
+	step(out, "add", reg("si"), imm(2));
+	step(out, "mov", mem("si"), reg("al"));
+	step(out, "or", reg("al"), reg("al"));
+	file_branch(out, "jnz", "findstatus", 0);
+	/* A single synthetic CP/M slot for user zero and logical extent zero. */
+	step(out, "mov", mem("di"), reg("al"));
+	step(out, "inc", reg("di"), no_operand);
+	step(out, "add", reg("si"), imm(find_dta + 1 - 2));
+	copy_bytes(out, "findname", 11, 0);
+	copy_bytes(out, "findpad", 20, 1);
+	/* SI now points at DTA+12. A normal DOS result prefixes the
+	 * directory entry with a drive byte, placing the size at DTA+29.
+	 * RC counts 128-byte records in the first 16 KiB logical extent. */
+	step(out, "add", reg("si"), imm(19));
+	step(out, "mov", reg("ax"), mem("si"));
+	step(out, "or", reg("ax"), reg("ax"));
+	file_branch(out, "jnz", "findfull", 0);
+	step(out, "sub", reg("si"), imm(2));
+	step(out, "mov", reg("ax"), mem("si"));
+	step(out, "cmp", reg("ax"), imm(16384));
+	file_branch(out, "jb", "findpart", 0);
+	file_label(out, "findfull", 0);
+	step(out, "mov", reg("ax"), imm(16384));
+	file_label(out, "findpart", 0);
+	step(out, "add", reg("ax"), imm(127));
+	step(out, "mov", reg("cl"), imm(7));
+	step(out, "shr", reg("ax"), reg("cl"));
+	step(out, "sub", reg("di"), imm(17));
+	step(out, "mov", mem("di"), reg("al"));
+	step(out, "xor", reg("al"), reg("al"));
+	file_label(out, "findstatus", 0);
+	step(out, "mov", reg("bl"), reg("al"));
+	file_label(out, "findret", 0);
+	step(out, "pop", reg("cx"), no_operand);
+	step(out, "pop", reg("dx"), no_operand);
+	step(out, "ret", no_operand, no_operand);
+	file_label(out, "findend", 0);
+	return search_bdos;
+}
+
 const backend_t msdos_backend = {
+	.prepare = prepare,
 	.name = "msdos",
 	.bdos = bdos,
 	.exit_program = exit_program,

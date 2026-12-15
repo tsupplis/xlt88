@@ -64,6 +64,7 @@ write_operand(FILE *out, const operand_t *value)
 	case operand_byte_memory:
 	case operand_memory:
 		fputs(value->kind == operand_byte_memory ? "byte [" : "[", out);
+		if (value->use_es) fputs("es:", out);
 		if (value->expression)
 			expression(out, value);
 		else
@@ -120,7 +121,7 @@ write_nasm(void *context, const output_t *event)
 	case output_origin:
 		fprintf(out, "\ttimes (%ld-($-$$+100h)) db 0", first->value);
 		break;
-	case output_alignment: fprintf(out, "\talign %ld, db 0", first->value); break;
+	case output_alignment: fprintf(out, "\talign %ld, db %ld", first->value, second->value); break;
 	case output_comment:
 		if (*event->text)
 			fprintf(out, "\t%s%s", *event->text == ';' ? "" : "; ", event->text);

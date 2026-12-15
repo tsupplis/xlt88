@@ -3,6 +3,20 @@
 #include "target.h"
 
 static void
+cascade(void)
+{
+	target_program_t program = {0};
+	emitter_t out = target_builder(&program);
+	instruction(&out, "jmp", operand(operand_branch, "dest"), no_operand);
+	instruction(&out, "jmp", operand(operand_branch, "dest"), no_operand);
+	for (int i = 0; i < 125; ++i) instruction(&out, "nop", no_operand, no_operand);
+	emit(&out, output_label, "dest", value(operand_immediate, 1), no_operand);
+	assert(target_shrink(&program));
+	assert(program.events[0].short_branch && program.events[1].short_branch);
+	target_destroy(&program);
+}
+
+static void
 fixture(int gap, int barrier, int backward, int folded)
 {
 	target_program_t program = {0};
@@ -104,10 +118,11 @@ main(void)
 	image_fixture("xor", 16, 1, 0);
 	flag_fixture("inc", 1);
 	flag_fixture("push", 0);
-	fixture(124, 0, 0, 1);
-	fixture(125, 0, 0, 0);
-	fixture(122, 0, 1, 1);
-	fixture(123, 0, 1, 0);
+	fixture(127, 0, 0, 1);
+	fixture(128, 0, 0, 0);
+	fixture(126, 0, 1, 1);
+	fixture(127, 0, 1, 0);
 	fixture(1, 1, 0, 0);
+	cascade();
 	return 0;
 }

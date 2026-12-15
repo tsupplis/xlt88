@@ -34,8 +34,15 @@ matches(const output_t *branch, const output_t *label)
 	    label->kind == output_label && label->operands[0].value && same(destination->text, label->text);
 }
 
+static int
+byte_register(const operand_t *op)
+{
+	return op->kind == operand_register && op->text && strlen(op->text) == 2 &&
+	    strchr("abcd", op->text[0]) && strchr("lh", op->text[1]);
+}
+
 /* Upper bounds for generated 8086 instructions, shared by all renderers.
- * Memory forms reserve seven bytes (including a possible segment prefix).
+ * Allow a segment override and a full displacement on direct addresses.
  * Unknown instructions and variable-size layout events remain barriers. */
 static int
 bound(const output_t *event)
@@ -58,11 +65,18 @@ bound(const output_t *event)
 				if (!strcmp(op, known[i])) break;
 			if (i == sizeof(known)/sizeof(known[0])) return -1;
 		}
-		for (size_t i = 0; i < 2; ++i)
-			if (event->operands[i].kind == operand_memory || event->operands[i].kind == operand_byte_memory) return 7;
+		for (size_t i = 0; i < 2; ++i) {
+			const operand_t *mem = &event->operands[i], *other = &event->operands[1-i];
+			if (mem->kind != operand_memory && mem->kind != operand_byte_memory) continue;
+			int indirect = !mem->expression && (same(mem->text, "bx") ||
+			    same(mem->text, "si") || same(mem->text, "di"));
+			int bytes = indirect ? 2 + !!mem->use_es : 5;
+			if (other->kind != operand_register) bytes += mem->kind == operand_byte_memory ? 1 : 2;
+			return bytes;
+		}
 		if (!strcmp(op, "jmp")) return event->short_branch ? 2 : 3;
 		if (!strcmp(op, "call")) return 3;
-		if (!strcmp(op, "mov")) return second->kind == operand_register ? 2 : 3;
+		if (!strcmp(op, "mov")) return second->kind == operand_register || byte_register(first) ? 2 : 3;
 		if (!strcmp(op, "push") || !strcmp(op, "pop")) return first->kind == operand_register ? 1 : 3;
 		if ((!strcmp(op, "inc") || !strcmp(op, "dec")) && first->kind == operand_register && first->text &&
 		    (!strcmp(first->text, "ax") || !strcmp(first->text, "bx") || !strcmp(first->text, "cx") ||
@@ -77,7 +91,7 @@ bound(const output_t *event)
 		    !strcmp(op, "sbb") || !strcmp(op, "cmp") || !strcmp(op, "and") ||
 		    !strcmp(op, "or") || !strcmp(op, "xor") || !strcmp(op, "test"))
 			return second->kind == operand_register ? 2 :
-			    first->kind == operand_register && first->text && !strcmp(first->text, "al") ? 2 : 4;
+			    byte_register(first) ? (same(first->text, "al") ? 2 : 3) : 4;
 		if (!strcmp(op, "ret")) return (first->kind == operand_register && !first->text && !first->expression) ? 1 : 3;
 		if (!strcmp(op, "lahf") || !strcmp(op, "sahf") || !strcmp(op, "nop") ||
 		    !strcmp(op, "pushf") || !strcmp(op, "popf") || !strcmp(op, "hlt") ||
@@ -100,11 +114,14 @@ fits(const target_program_t *program, size_t from, const output_t *branch)
 		found = i;
 	}
 	if (found == program->count) return 0;
-	low = found < from ? found : from + 1;
-	high = found < from ? from + 1 : found;
+	/* rel8 is relative to the end of the new two-byte instruction.
+	 * In a forward fold the old JMP disappears from the gap. */
+	low = found < from ? found + 1 : from + 1;
+	high = found < from ? from : found;
 	for (i = low; i < high; ++i) {
+		if (&program->events[i] == branch) continue;
 		int size = bound(&program->events[i]);
-		if (size < 0 || (distance += size) > 127) return 0;
+		if (size < 0 || (distance += size) > (found < from ? 126 : 127)) return 0;
 	}
 	return 1;
 }
@@ -230,20 +247,17 @@ coalesce_flags(target_program_t *program)
 	}
 }
 
-int
-target_shrink(target_program_t *program)
+static int
+shorten_branches(target_program_t *program)
 {
-	size_t i;
-	coalesce_flags(program);
-	reuse_flag_image(program);
-	defer_flag_restore(program);
-	for (i = 0; i < program->count; ++i) {
+	int changed = 0;
+	for (size_t i = 0; i < program->count; ++i) {
 		output_t *branch = &program->events[i];
 		int code = condition(branch);
 		size_t jump, label;
 		if (code < 0) {
-			if (is_instruction(branch, "jmp") && fits(program, i, branch))
-				branch->short_branch = 1;
+			if (!branch->short_branch && is_instruction(branch, "jmp") && fits(program, i, branch))
+				branch->short_branch = changed = 1;
 			continue;
 		}
 		jump = next(program, i);
@@ -253,7 +267,7 @@ target_shrink(target_program_t *program)
 		    fits(program, i, &program->events[jump])) {
 			output_t *transfer = &program->events[jump];
 			char *name = malloc(strlen(conditions[code ^ 1]) + 1);
-			if (!name) return 0;
+			if (!name) return -1;
 			strcpy(name, conditions[code ^ 1]);
 			free((void *)branch->text);
 			branch->text = name;
@@ -265,10 +279,24 @@ target_shrink(target_program_t *program)
 			free((void *)transfer->text);
 			memset(transfer, 0, sizeof(*transfer));
 			transfer->kind = output_line_end;
-			branch->short_branch = 1;
-		} else if (fits(program, i, branch)) {
-			branch->short_branch = 1;
+			branch->short_branch = changed = 1;
+		} else if (!branch->short_branch && fits(program, i, branch)) {
+			branch->short_branch = changed = 1;
 		}
 	}
-	return 1;
+	return changed;
+}
+
+int
+target_shrink(target_program_t *program)
+{
+	int changed;
+	coalesce_flags(program);
+	reuse_flag_image(program);
+	defer_flag_restore(program);
+	/* Each success removes a JMP or permanently marks a branch short. */
+	do {
+		changed = shorten_branches(program);
+	} while (changed > 0);
+	return changed == 0;
 }

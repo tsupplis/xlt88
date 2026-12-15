@@ -18,7 +18,9 @@ ASM80 output to inspect recovered source. Output and state use normal staging.
 Discovery follows direct transfers and call continuations from 0100h. Bounded
 instruction analysis tracks return-address adjustments for inline arguments;
 literal/register/stack hints can recover stack-loaded entries and inline jump
-targets. An adjacent LHLD/PCHL also identifies an initial indirect pointer word
+targets. Two consecutive low/high byte reads traced from the saved return
+address to PCHL can produce a relocatable `word` candidate. Matching literal
+values alone are insufficient. LHLD/PCHL also identifies an initial pointer word
 and its candidate destination; runtime writes may add or replace destinations.
 No application names or fixed helper addresses are recognized.
 
@@ -39,8 +41,9 @@ load addresses. Unmarked LXI operands remain numeric constants. A supplied map
 is your reviewed classification; the translator checks its structural validity,
 not its semantic truth. Unknown ranges are rejected. Discovery adds `ptr` candidates when register
 provenance reaches a memory access, stack/indirect transfer or known BDOS pointer
-argument. Copies, pair increments, saved pairs and direct callees are followed;
-byte arithmetic and overwrites invalidate provenance. Searches are bounded,
+argument. A bounded straight-line prefix can supply C before LXI. Selector
+copies and tail jumps to BDOS qualify. Copies, saved pairs and direct callees are followed.
+Byte arithmetic and overwrites invalidate provenance. Searches are bounded,
 and candidates still require review. In-image integers used only for arithmetic
 remain literal; the analyzer does not reinterpret every in-image number.
 
@@ -73,7 +76,9 @@ ptr 0100
 | gap start end | Reviewed zero padding; emit ORG end to preserve the following fixed address |
 
 Direct branches/memory operands already mean addresses. In-image references
-must reach decoded boundaries; lxxxx labels enter normal [state](labels.md).
+must reach decoded boundaries. Direct transfers require an instruction start.
+Both bytes of an in-image LHLD/SHLD must be present and outside gaps.
+Generated lxxxx labels enter normal [state](labels.md).
 One-past-end pointers are supported. Other LXI constants stay numeric. Numeric
 out-of-image addresses retain their value without promising target equivalence.
 

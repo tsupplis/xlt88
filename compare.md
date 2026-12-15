@@ -7,13 +7,35 @@ listings, cross-checked against H86. This is not exhaustive equivalence proof.
 
 | Program | XLT86 instruction bytes | xlt88 | Difference |
 | --- | ---: | ---: | ---: |
-| VTL-2 | 1626 | 1743 | +117 |
-| WASH15, XLT86 explicit port | 1672 | 1946 | +274 |
-| DISK7, both explicit ports | 3440 | 3937 | +497 |
+| VTL-2 | 1626 | 1731 | +105 |
+| WASH15, XLT86 explicit port | 1672 | 1945 | +273 |
+| DISK7, XLT86 explicit port | 3440 | 3941 | +501 |
 
-Raw DISK7 is 3429 versus 3932; port changes must not be mistaken for optimizer
-effects. Existing reference inputs remain unchanged. The benchmark reports now
+Raw XLT86 DISK7 is 3429 bytes. The xlt88 measurement includes the five
+automatic ES prefixes. Reference inputs remain unchanged. The reports
 include instruction-family byte accounting, not just mnemonic counts.
+
+## Controlled before and after measurements
+
+Both xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.
+Columns show instruction bytes after each pass. The mixed-service change
+does not affect these three shared-body dispatchers.
+
+| Program | Starting build | Register and PSW changes | Nested calls | Short branches | Saved | Loaded span before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| VTL-2 | 1743 | 1734 | 1734 | 1731 | 12 | 1936 → 1936 |
+| WASH15 | 1951 | 1951 | 1951 | 1945 | 6 | 3888 → 3888 |
+| DISK7 | 3956 | 3950 | 3950 | 3941 | 15 | 5456 → 5440 |
+
+The previous DISK7 table included five ES prefixes but omitted the 19 extra
+bytes for guarded service 2/5 dispatch. Listing comparison with the earlier
+3932-byte build isolates those two changes. The measured starting build
+already contained both. No selector guard or segment override was dropped.
+
+The branch pass uses the signed rel8 limits of −128 and +127, including
+the two-byte branch on backward paths and excluding the deleted JMP on
+forward folds. Tests check the encoded boundary displacements on all eight
+target/emitter combinations, out-of-range forms and cascaded shortening.
 
 ## VTL-2: classification
 
@@ -34,15 +56,15 @@ The complete net instruction-byte difference can be accounted for as follows:
 
 | Instruction family | xlt88 minus XLT86 bytes |
 | --- | ---: |
-| LAHF/SAHF | +33 |
+| LAHF/SAHF | +32 |
 | XOR (28 auxiliary-carry inversions) | +84 |
 | AND/OR | +26 |
 | PUSH/POP | +16 |
-| XCHG | +6 |
+| XCHG | -2 |
 | ADD/SHL | +4 |
 | MOV | -52 |
-| Other, net | 0 |
-| Total | +117 |
+| Other, net | -3 |
+| Total | +105 |
 
 These are families, not independent semantic causes. For example, AND's
 8080 auxiliary-carry handling contributes to several rows. ASM86 inserts 68
@@ -50,9 +72,10 @@ CS overrides in XLT86's VTL memory accesses; xlt88 uses DS under the shared
 segment model. Those 68 bytes saved offset additional MOV instructions.
 Both load spans remain 1936 bytes: extra code consumes fixed-ORG padding.
 
-XLT86 also omits some accumulator-restoring XCHG instructions after PUSH PSW.
-xlt88 preserves A without general register liveness. These are candidates for
-analysis, not established defects or permission to drop restores globally.
+Byte-register liveness removes four accumulator-restoring XCHGs and
+one SAHF in VTL. PUSH PSW still writes the complete word. POP PSW still
+consumes it and restores every observable part. In particular, if only
+flags are live, XCHG must still put the saved flag byte in AH for SAHF.
 The observed SUI/PUSH PSW mismatch is documented in README.
 
 One proven redundancy was removed generically: SAHF; word INC/DEC; SAHF can
@@ -66,7 +89,7 @@ one additional byte in VTL's nxtuu path; WASH and DISK are unchanged.
 | Pattern | WASH15 | DISK7 | Interpretation |
 | --- | ---: | ---: | --- |
 | Auxiliary-carry inversions | 25 | 56 | Same conservative flag strategy as VTL; not all proved necessary |
-| Static PUSH ES sites | 28 | 37 | Native-call preservation, including adapter/dispatch code |
+| Static PUSH ES sites | 28 | 38 | Native-call preservation, including adapter/dispatch code |
 | Reset block instruction bytes | 61 | 61 | XLT86 uses MOV CL,13; INT 224 (4 bytes); xlt88 additionally selects drive, scans and restores DMA |
 | Reset data/reserved bytes added | 15/149 | 15/149 | OS semantics, not instruction optimizer overhead |
 | Extra near-JMP bytes before dispatch sharing | 51 | 81 | Branch expansion/dispatch; investigate ranges before changing |
@@ -77,20 +100,37 @@ interrupt. The backend declares equivalent native lowerings. Proven sets use
 one body directly; guarded sets retain every comparison and unmatched native
 fallback. Flags are restored on both matched and unmatched paths. Reset,
 direct I/O, far pointers and unsupported services are excluded. WASH saves
-19 code bytes and 16 loaded bytes (3904 to 3888); VTL/DISK are unchanged.
+19 code bytes and 16 loaded bytes (3904 to 3888). The WASH sizing guard
+subsequently added five instruction bytes without changing the loaded span.
+Mixed-service dispatch now keeps one saved flag image across comparisons
+and restores it on each selected arm or fallback. A 2/6/9 test eliminates
+one PUSHF and one POPF on each target and runs all three choices.
 DISK's function-6 lowering also checks the CP/M-80
 FEh output convention; native pass-through alone is not the same contract.
 
 WASH PNAME accesses use address EQU aliases in xlt88; the XLT86 port uses DI
 to avoid ASM86's code-label type rejection. The accesses remain byte-sized.
-DISK still needs the five explicit ES pointer-read overrides in both ports.
+DISK needs five ES edits in XLT86. xlt88 infers all five from BDOS results.
 The comparison does not resolve its CP/M 2.2/3.x allocation assumptions.
 
-WASH interrupt state differs: the patched reference adds STI after stack
-setup; xlt88 translates the original DI and leaves interrupts disabled.
-This is an outstanding native-port review item, not grounds to invent an
-automatic STI rule. Emulator transcript parity does not validate interrupt
-delivery. DISK's reference likewise includes explicit CLI/STI stack edits.
+### Stack and interrupt state
+
+The application tests extract the reviewed SS/SP instruction sequences
+from the built CMD images using listing addresses. Each sequence runs with
+SS initially different from DS and with IF initially clear and set. All
+12 executions check the resulting SS, SP and IF before printing a result.
+
+| Program and site | Ported XLT86 | xlt88 |
+| --- | --- | --- |
+| WASH startup | SS = DS, SP = 0E2Eh, IF set | SS = DS, SP = 0FE3h, IF clear |
+| DISK startup | SS = DS, SP = 1400h, IF set | SS = DS, SP = 1699h, IF preserved |
+| DISK reset | SS unchanged, SP = 1400h, IF preserved | SS = DS, SP = 1699h, IF preserved |
+
+SP addresses follow each build's layout. The WASH port inserts STI after
+the source DI. The DISK port adds CLI/STI at startup and assumes SS remains
+correct at reset. xlt88 follows the source interrupt policy and reselects DS
+as the stack segment on both DISK paths. Real interrupt delivery and timing
+remain untested. These differences require an explicit port decision.
 
 ## Executed sequence classification
 
@@ -99,6 +139,11 @@ separately from fresh source probes whose observation can change optimization.
 Each passing native variant completes 128 states: all 32 source PSWs and
 four word boundaries. Checks capture flags before comparisons and use byte
 canaries around odd-address memory. Negative witnesses stop at first mismatch.
+
+A separate identical-input test passes all 32 source flag combinations on
+both fresh translations. It checks A/B/C/D/E/H/L, PSW restoration across
+nested calls, SP balance and overlapping word stores at both address parities
+with neighbours guarded. This covers one program and its observed state.
 
 | Difference / location | Verdict and evidence |
 | --- | --- |
@@ -114,7 +159,7 @@ canaries around odd-address memory. Negative witnesses stop at first mismatch.
 | BDOS 13 adapter in WASH/DISK | Fresh XLT86 probe fails reset-to-A; xlt88 passes. Existing reset suite also verifies DMA, dollar-file result and file preservation |
 | BDOS 6 FEh adaptation in DISK | Fresh XLT86 emits no FEh character; xlt88 emits FEh under the emulator |
 | WASH PNAME addressing | Both patched DI access and xlt88 EQU access are byte-sized; selected memory-width tests and WASH scenarios pass |
-| DISK five ES reads | Explicit ports required; native far-pointer suite passes. No automatic pointer conversion claimed |
+| DISK five ES reads | Automatic in xlt88. The four DPB reads and allocation-vector loop match reference tests |
 | WASH STI/manual stack edits | Observable port change, not equivalent to source DI. Hardware interrupt behavior remains unverified |
 
 Fresh source witnesses (hex A/PSW; expected from the existing 8080 model):
@@ -134,6 +179,30 @@ device behavior and real interrupt delivery remain outside that evidence.
 No xlt88 defect was exposed by these checks. This classifies selected differing
 patterns, not every possible application execution or register substitution.
 
+## Operand comparison
+
+`python3 tests/xltseq.py --operands` runs the 95 operation/form groups
+from the CPU suite plus DAA. Each input uses A=98h, operand=01h (98h when
+aliased to A) and initial PSW=03h. Unary operations start with byte 98h.
+The test captures the result and PSW immediately, before comparing either.
+It uses one vector per form and keeps initial AF clear for the emulator's
+rotate limitation. The separate CPU regression includes both AF states.
+
+| Operations | Forms | XLT86 result and PSW matches | xlt88 result and PSW matches |
+| --- | ---: | ---: | ---: |
+| ADD, ADC, ORA, XRA | 36 | 36 | 36 |
+| SUB, SBB, CMP, ANA | 36 | 0 | 36 |
+| INR | 8 | 8 | 8 |
+| DCR | 8 | 0 | 8 |
+| RLC, RRC, RAL, RAR, STC, CMC, DAA | 7 | 7 | 7 |
+| CMA | 1 | 0 | 1 |
+| Total | 96 | 51 | 96 |
+
+Both translators matched the model's result byte on every vector. Only the
+auxiliary-carry bit differed for 44 XLT86 forms. CMA produced 67h in both
+translations, with PSW 02h in XLT86 and the expected 03h in xlt88. These
+observations are specific to fresh translations and the tested inputs.
+
 ## Caller-aware flag analysis
 
 Following only named calls would be unsound: cpbd has two explicit callers
@@ -149,25 +218,14 @@ addresses and altered return stacks. flow.c now supplies the graph consumed
 by flag analysis: fall-through crosses labels, direct targets and call
 continuations are distinct, and conditional returns retain their skipped path.
 Indirect targets, ambiguous/data labels and return destinations stay unknown.
-The old private edge resolver is removed. A bounded call-site proof now
-summarizes reads/preserved flags along stack-neutral, store-free leaf paths.
-It uses the particular caller's continuation; conditional returns and direct
-tail branches are included. Nested calls, stack changes, memory writes and
-unresolved paths fall back conservatively. Other entries do not invalidate
-this invocation's proof, because shared callee code is not weakened.
-The regression includes a direct caller that discards flags and a second
-caller falling through into the same routine that observes PSW. Both must work.
-A focused two-version assembly comparison shrinks a caller/leaf example from
-40 to 35 instruction bytes. VTL/WASH/DISK gain no further bytes from this
-bounded proof. Global removal of shared return flags remains unproved; do not
-expand this into a general return-stack analysis merely to chase size parity.
+The call-site analysis combines register and flag reads with the values
+passed through to that caller's continuation. It handles conditional calls,
+conditional returns and direct tail branches through up to eight nested calls.
+Recursion, explicit stack changes, memory writes and unresolved paths keep
+the conservative result. Shared callee code keeps its return obligations.
 
-No new numerical xlt88 defect was demonstrated by this audit. Unproved
-redundancy remains unproved.
-Current validation: optimizer unit cases, eight flag-flow and branch variants,
-VTL source/COM on eight target/emitter pairs, and four-emitter WASH/DISK
-reference checks with documented ports. The full CPU matrix was not rerun.
-Dispatch sharing additionally passes backend equivalence checks against every
-eligible individual service, eight-target service-set and guarded-selector
-execution (including alias mutation and singleton fallback), and native-call
-contract tests. No DOS lowering was changed.
+The regression includes a caller that discards flags and another that observes
+PSW through the same routine. A focused leaf case previously shrank from 40 to
+35 instruction bytes. The nested extension saves no additional application
+bytes in these three listings. General removal of corrections at shared
+returns still needs proof of all entries and return destinations.

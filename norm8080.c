@@ -8,7 +8,7 @@ static int
 expression_field(const char *opcode)
 {
 	static const char *const first[] = {
-		"equ", "db", "dw", "ds", "org", "align", "lda", "sta", "lhld", "shld",
+		"equ", "end", "db", "dw", "ds", "org", "align", "lda", "sta", "lhld", "shld",
 		"adi", "aci", "sui", "sbi", "ani", "xri", "ori", "cpi", "in", "out", "rst",
 		"jmp", "jnz", "jz", "jnc", "jc", "jpo", "jpe", "jp", "jm",
 		"call", "cnz", "cz", "cnc", "cc", "cpo", "cpe", "cp", "cm"
@@ -38,6 +38,7 @@ emit_named_8080(const source_program_t *program, const symbol_table_t *symbols, 
 			if (label) strcpy(renamed.label, label->preferred);
 			switch (expression_field(stmt->opcode)) {
 			case 1:
+				if (!stmt->first[0]) break;
 				if (!symbols_text(symbols, record->statement.first, renamed.first, sizeof(renamed.first))) goto too_long;
 				break;
 			case 2:

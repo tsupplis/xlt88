@@ -40,6 +40,10 @@ with tempfile.TemporaryDirectory() as directory:
                 build('memsvc', source.replace('CHOICE', str(choice)).replace('MUTATE', ''), flavor)
                 output = execute('memsvc')
                 assert expected in output, (target, flavor, choice, output)
+            guarded = source.replace('CHOICE', '0').replace('MUTATE', '').replace(
+                ' mov c,a\n call 5', ' mov c,a\n xra a\n cz 5')
+            build('guarded', guarded, flavor)
+            assert b'STRINGDONE' in execute('guarded')
             renamed = source.replace('selector', 'routebyte').replace('save:', 'storeit:').replace('jmp save', 'jmp storeit')
             build('renamed', renamed.replace('CHOICE', '0').replace('MUTATE', ''), flavor)
             assert b'STRINGDONE' in execute('renamed')

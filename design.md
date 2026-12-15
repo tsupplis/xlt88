@@ -24,7 +24,7 @@ is immutable and may be lowered independently for both OS targets.
 | comhint | Bounded literal/register/stack hints; candidate discovery only, never native execution |
 | symbols/state/layout | Shared names, EQU trees, source addresses and validated state |
 | norm8080: emit_named_8080 | Borrow source/symbols; emit normalized CP/M ASM source |
-| flow: flow_build | Owned per-record graph; explicit fall-through, call target/continuation, conditional return and unknown edges |
+| flow / farptr | Per-record successors and conservative ES read selection from backend result contracts |
 | osrecog / flags / regions / fcb* | Owned conservative analysis plans; flags consumes flow; no application-name rules |
 | trans: lower_named | Borrow source/symbols/backend; build owned target_program_t |
 | cpm86/msdos/reset/conbuf | Native service ABI and stack/buffer adapters |
@@ -53,6 +53,18 @@ old path when replacing it. Completion is unchanged behavior/ownership and
 passing existing relevant tests; no new framework or test harness is needed.
 This is maintenance, not an open functional milestone.
 
+Native lowering borrows a source view with per-record transfer bindings.
+Emission, selector propagation, flag analysis and FCB checks share those
+destinations. An optional backend preparation hook emits program-specific
+support once, such as private DOS directory search state.
+After an unconditional jump, comments and EQU definitions do not create an
+independent path into the target. A zero-width ALIGN before an instruction
+preserves register facts. Native code padding uses NOPs so sequential
+execution can cross it safely. Data alignment retains its zero fill.
+CP/M-86 record sizing loops can saturate the trial endpoint on carry when
+comparing it against the decremented base-page limit. Recognition requires
+a literal 128-byte step and checks the comparison routine, back edge and
+entries. Other strides retain wrapping DAD arithmetic.
 Fixed origins and known source boundaries are preserved; expansion overflow,
 overlap and unknown reordered-region sizes fail. Flag analysis starts live;
 unknown edges remain conservative. FCB storage/field proofs are bounded, not
@@ -60,11 +72,19 @@ whole-program alias analysis. Service selector policy is in [api.md](api.md).
 flow.h distinguishes a call continuation from a resolved return destination.
 Labels do not terminate fall-through; data, unknown syntax and indirect jumps
 are barriers. Return destinations remain unknown until stack/entry ownership
-is proved. flags.c now summarizes stack-neutral, store-free leaf paths at each
-direct call: required inputs = reads OR (continuation needs AND passed flags).
-Conditional returns and direct tail branches participate; nested calls, stack
-changes and unresolved paths retain the old conservative analysis. Shared
-callee output flags are not removed based on one caller's needs.
+is proved. flags.c tracks A, B, C, D, E, H and L independently alongside
+the five flags. A missing live bit proves replacement before use on every
+successor. Direct calls require values read by the callee and those passed
+through to the continuation. Summaries compose through eight nested calls,
+conditional returns and direct tail branches. Recursion, possible writes to
+a saved return address, explicit stack changes and unresolved calls prevent
+this refinement. Shared bodies retain conservative return requirements.
+
+The PSW lowering always performs the source stack transfer. It restores A
+and flags only when needed. AND may borrow DL when E is dead. DAA may borrow
+DX when both D and E are dead. The branch pass measures from the end of the
+prospective short instruction, excludes removed transfers and repeats until
+no more branches shrink. Variable layout and ambiguous labels block shortening.
 
 Review implicit page alignment, low-byte pointer arithmetic, numeric/code
 pointers, inline return-address data, self-modification, SS:SP/DI/EI, native

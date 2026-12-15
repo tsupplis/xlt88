@@ -134,8 +134,19 @@ with tempfile.TemporaryDirectory() as directory:
     result = subprocess.run([str(exe), '--dialect=com', '--emit=asm80',
                              str(source), str(listing)], capture_output=True, timeout=10)
     assert result.returncode == 2, result.stderr
-    assert 'data 0103 0105' in listing.with_suffix('.map').read_text()
+    assert 'word 0103 0105' in listing.with_suffix('.map').read_text()
     assert re.search(r'l0140:\s+ret', listing.read_text())
+
+    # Matching literal bytes alone are insufficient evidence of relocation.
+    for helper, kind in (('e12323e5211001e9', 'data'), ('e15e235623e5ebe9', 'word')):
+        inline = bytes.fromhex('cd08011001c30000'+helper+'1e4b0e02cd0500c9')
+        listing = work/(kind+'.asm')
+        source.write_bytes(inline)
+        result = subprocess.run([str(exe), '--dialect=com', '--emit=asm80',
+                                 str(source), str(listing)], capture_output=True, timeout=10)
+        assert result.returncode == 2, result.stderr
+        inline_map = listing.with_suffix('.map').read_text()
+        assert kind+' 0103 0105' in inline_map, inline_map
 
     # A stack-loaded entry survives a tail jump; resetting SP discards old hints.
     for name, data, expected in (
@@ -151,6 +162,10 @@ with tempfile.TemporaryDirectory() as directory:
 
     # Address use, not an in-image number alone, supplies ptr candidates.
     for name, data, pointers in (
+        ('before', '0e09110b01cd0500c300004124', {0x102}),
+        ('tail', '1108010e09c305004124', {0x100}),
+        ('copy', '110c013e094fcd0500c300004124', {0x100}),
+        ('change', '0e09110d010e02cd0500c300004124', set()),
         ('direct', '2107017ec300002a', {0x100}),
         ('replace', '210a01210a017ec300002a', {0x103}),
         ('integer', '11080121000019c92a', set()),
@@ -313,6 +328,11 @@ with tempfile.TemporaryDirectory() as directory:
         (binary, annotations+'#'+('x'*256)+'\n'),
         (binary, annotations+'ptr 103\x00ignored'),
         (binary, annotations.replace('112', '1000000000000')),
+        (bytes.fromhex('c30301c9'), 'code 100 103\ndata 103 104\n'),
+        (bytes.fromhex('cc03010000'), 'code 100 103\nword 103 105\n'),
+        (bytes.fromhex('ca0301'), 'code 100 103\n'),
+        (bytes.fromhex('220401c900000000c9'), 'code 100 104\ndata 104 105\ngap 105 108\ncode 108 109\n'),
+        (bytes.fromhex('2a0401c900'), 'code 100 104\ndata 104 105\n'),
         (bytes.fromhex('c30101'), 'code 100 103\n'),
         (bytes.fromhex('210001'), 'code 100 101\ndata 101 103\n'),
         (b'\x00\x00', 'data 100 102\n'),
@@ -330,6 +350,9 @@ with tempfile.TemporaryDirectory() as directory:
 
     for target, flavor in product(('msdos', 'cpm86'), ('nasm', 'asm86', 'masm3', 'drasm86')):
         _, build, execute = runner(work, target)
+        mapping.write_text(inline_map)
+        build('inline', inline, flavor, dialect='com', com_map=mapping)
+        assert execute('inline').rstrip(b'\r\n') == b'K', (target, flavor)
         mapping.write_text(annotations)
         build('comtest', binary, flavor, dialect='com', com_map=mapping)
         assert b'COM OK' in execute('comtest'), (target, flavor)

@@ -39,11 +39,69 @@ pointer: dw message
  end
  org 50h
 '''
+# Use a disposable base page and an unaligned first byte. Five records
+# fit before the upper limit. The sixth addition wraps to 0003h.
+sizing = """ org 100h
+ lhld 6
+ shld saved
+ lxi h,0fff0h
+ shld 6
+ lxi b,0
+ lhld 6
+ dcx h
+ xchg
+ lhld base
+again: inx b
+ push d
+ lxi d,128
+ dad d
+ pop d
+ call check
+ jnc again
+ dcx b
+ lhld saved
+ shld 6
+ mov a,c
+ cpi 5
+ jnz fail
+ mov a,b
+ ora a
+ jnz fail
+ lxi h,0ff83h
+ lxi d,128
+ dad d
+ mov a,l
+ cpi 3
+ jnz fail
+ lxi d,ok
+ mvi c,9
+ call 5
+fail: jmp 0
+check: mov a,d
+ cmp h
+ rnz
+ mov a,e
+ cmp l
+ ret
+base: dw 0fd03h
+saved: ds 2
+ok: db 'COUNT OK$'
+ end
+"""
+# The same loop can count down through 1 and 0 before wrapping to FFFFh.
+# Carry on the first subtraction must not terminate it.
+countdown = sizing.replace('0fff0h', '300h').replace('0fd03h', '2')
+countdown = countdown.replace('lxi d,128', 'lxi d,0ffffh', 1).replace('cpi 5', 'cpi 2')
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     for target in ('msdos','cpm86'):
         _, build, execute = runner(work,target)
         for flavor in ('nasm','asm86','masm3','drasm86'):
+            if target == 'cpm86':
+                build('count', sizing, flavor)
+                assert b'COUNT OK' in execute('count', timeout=4), flavor
+                build('down', countdown, flavor)
+                assert b'COUNT OK' in execute('down', timeout=4), flavor
             build('regions',source,flavor)
             assert b'REGIONS OK' in execute('regions'), (target,flavor)
             print(target,flavor,'fixed regions, pointer data and source boundary passed',flush=True)

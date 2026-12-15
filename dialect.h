@@ -20,11 +20,23 @@ typedef struct source_record {
 	char *origin_file; /* Owned; NULL for stream-only sources. */
 } source_record_t;
 
+/* Optional, borrowed layout facts for a native translation. Raw and
+ * normalized source programs have no bindings. */
+typedef struct source_binding {
+	long address, target; /* Source offset and destination record, or -1. */
+	int internal; /* Emit a synthetic entry at this record. */
+	int code_alignment; /* Align before the first alias of an instruction. */
+	int transparent; /* Zero-width directive within a code alignment group. */
+	const char *problem;
+	int code_value; /* Non-transfer operand may expose a code address. */
+} source_binding_t;
+
 typedef struct source_program {
 	source_record_t *records;
 	size_t count;
 	char **files; /* Owned input paths, including transitive includes. */
 	size_t file_count;
+	const source_binding_t *bindings;
 } source_program_t;
 
 typedef struct dialect {

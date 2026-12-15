@@ -1,8 +1,4 @@
-"""Native far-result ABI with explicit test-only target consumer adjustments.
-
-This tests native entry-point lowering, not automatic 8080 pointer conversion.
-A raw INT E0h serves as the ABI oracle; the test inserts segment-aware reads.
-"""
+"""Check automatic far reads and compare native results with a raw INT E0h."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,6 +24,23 @@ with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     _, build, execute = runner(work, 'cpm86')
     for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+        # A join with an ordinary pointer, a half overwrite and a later
+        # service all invalidate automatic segment selection.
+        for change, count in ((' inx h\n', 1), (' mvi l,0\n', 0),
+                              (' jz join\n lxi h,80h\njoin: nop\n', 0),
+                              (' jz join\n lxi h,80h\nval equ 42\njoin: nop\n', 0),
+                              ('val equ 42\n', 1),
+                              (' jmp join\n; comment\njoin: nop\n', 1),
+                              (' jmp join\njoin:\n align 4\n', 1),
+                              (' jmp $+3\n\nval equ 42\n', 1),
+                              (' jmp join\n; separate block\n lxi h,80h\njoin: nop\n', 0),
+                              (' jz join\n lxi h,80h\n ds 0\njoin: nop\n', 0),
+                              (' jz join\n lxi h,80h\n align 1\njoin: nop\n', 0),
+                              (' mvi c,11\n call 5\n', 0), (' push h\n pop h\n', 1)):
+            build('faruse', ' mvi c,31\n call 5\n'+change+' mov a,m\n jmp 0\n end\n', flavor)
+            path = work / ('faruse.a86' if flavor in ('asm86', 'drasm86') else 'faruse.asm')
+            memory = {'nasm': '[es:bx]', 'masm3': 'byte ptr es:[bx]'}.get(flavor, 'es:byte ptr [bx]')
+            assert path.read_text().count(memory) == count, (flavor, change)
         for function, dynamic in ((27, False), (31, False), (27, True), (31, True)):
             text = source.replace('FUNCTION', str(function))
             if dynamic:

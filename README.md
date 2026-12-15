@@ -75,17 +75,17 @@ stronger in integrated macro reading, DOS targeting and assembler choice.
 
 | Area | XLT86 | xlt88 | Advantage / consequence |
 | --- | --- | --- | --- |
-| Optimization analysis | Global register/flag liveness | Flag liveness, branch shortening and targeted OS/FCB analyses; no equivalent general register-liveness optimizer | **XLT86: smaller instruction streams in the three measured cases**; semantic and speed superiority are not established |
+| Optimization analysis | Global register/flag liveness | Byte-register and flag liveness, bounded direct-call summaries, branch shortening and targeted OS/FCB analyses | **XLT86: smaller instruction streams in the three measured cases**; semantic and speed superiority are not established |
 | Optimization controls and inspection | Block traces and return-flag assumptions | No comparable user-facing trace or return-contract controls | **XLT86** for inspecting/tuning translation |
 | Memory models | Overlapping 8080 model, compact model and segment controls | Shared 8080-model layout; RMAC sections flattened; no compact-model output | **XLT86** for separate code/data layouts |
 | Macro programs | Requires externally expanded macro/repeat source | Built-in M80/MAC/RMAC expansion within documented subsets | **xlt88**: fewer preparation steps; unsupported dialect semantics must fail |
-| DOS targeting | No DOS backend documented | 25/39 source BDOS functions mapped to DOS, including FCB adapters | **xlt88**: a capability XLT86 does not provide; incomplete coverage remains |
-| Assembler choice | ASM86 output | NASM, ASM86, MASM 3, DRASM86 | **xlt88**: four usable toolchains |
+| DOS targeting | No DOS backend documented | 27/39 source BDOS functions mapped to DOS, including directory names and first-extent counts | **xlt88**: a capability XLT86 does not provide; incomplete coverage remains |
+| Assembler choice | ASM86 output | NASM, ASM86, MASM 3, RASM-86 | **xlt88**: four usable toolchains |
 | Editable naming state | No comparable round-trip state documented | Export/import preferred labels and EQU names for unchanged source | **xlt88** for repeatable renaming |
 | COM binaries | No binary-input reader documented | Automatic draft map/listing, then reviewed-map translation; difficult binaries remain unresolved | **xlt88 has a facility, not a closed solution**; native output requires a reviewed map |
 | CP/M-86 correctness | Native translation, with manual patches needed in two supplied ports | 39/39 documented lowerings, with native-structure/segment and application assumptions still requiring review | **No demonstrated general winner**; function counts do not prove semantic equivalence |
 | CPU correctness | Reference application behavior available | Extensive instruction/flag regression, with an identified emulator dependency | **No demonstrated winner** without running the same CPU suite against both |
-| Application readiness | Working VTL-2 directly; working WASH15/DISK7 after patches | VTL-2 passes both targets/four assemblers; WASH has port boundaries; DISK7 explicit ES port matches browsing and copy checks | **Tested scenario parity**, with manual port boundaries remaining |
+| Application readiness | Working VTL-2 directly; working WASH15/DISK7 after patches | VTL-2 passes both targets/four assemblers; WASH has port boundaries; DISK7 matches browsing and copy checks with automatic ES reads | **Tested scenario parity**, with manual port boundaries remaining |
 
 XLT86 capabilities above come from its [1981 User's Guide](https://bitsavers.trailing-edge.com/pdf/digitalResearch/cpm/XLT86_Users_Guide_Sep81.pdf),
 sections 1–3; xlt88 claims come from current code and recorded tests. “Not
@@ -99,16 +99,16 @@ listings, cross-checked with initialized H86 byte totals; no timing claim is mad
 
 | Program | Fresh XLT86 instruction bytes | xlt88 instruction bytes | Runtime comparison / adjustments |
 | --- | ---: | ---: | --- |
-| VTL-2 | 1,626 | 1,743 | Console and script transcripts match; no reference port edits |
-| WASH15 | 1,672 | 1,946 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes; raw output has two assembly errors |
-| DISK7 | 3,440 | 3,937 | Browsing, free-space and copying match; XLT86 SS setup and five ES reads, xlt88 five ES reads |
+| VTL-2 | 1,626 | 1,731 | Console and script transcripts match; no reference port edits |
+| WASH15 | 1,672 | 1,945 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes; raw output has two assembly errors |
+| DISK7 | 3,440 | 3,941 | Browsing, free-space and copying match; XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
 
-VTL-2 has 129 versus 12 bytes of ORG padding: both loaded spans round to 1,936
+VTL-2 has 129 versus 24 bytes of ORG padding: both loaded spans round to 1,936
 bytes despite the instruction difference. WASH15 and DISK7 each add 15 initialized
 and 149 reserved bytes in xlt88's BDOS reset adapter; this implements source OS
 behaviour and must not be counted as gratuitous optimizer overhead. Reports
-separate instruction/data/reserve/ORG bytes and rounded load spans. DISK7's raw
-instruction counts are 3,429 / 3,932 before explicit target-port edits.
+separate instruction/data/reserve/ORG bytes and rounded load spans. Raw XLT86
+uses 3,429 DISK7 instruction bytes before its explicit port edits.
 
 DISK7 preparation expands MAC through the normalized emitter, renames seven
 symbols, restores the conditional CLRSCR code label, defers RINGBASE EQU, removes
@@ -124,12 +124,12 @@ classifies flag, register, OS-adapter and native-port differences in all three.
 Sharing equivalent guarded CP/M-86 service bodies saves 19 WASH bytes while
 retaining the original selector checks and native fallback.
 
-Optimization priorities from the listings:
-1. Investigate flag preservation first: VTL-2 has 32/32 LAHF/SAHF instructions
-   from XLT86 versus 48/49 from xlt88. Remove saves only when unobservability is proved.
-2. Separate BDOS adapter and register-save costs from general register allocation;
-   WASH15/DISK7 differences include deliberately stronger OS lowering.
-3. Evaluate register substitutions only with explicit alias and byte-access contracts.
+The latest pass saves 12 instruction bytes in VTL-2, 6 in WASH15 and 15
+in DISK7 on identical inputs. It tracks individual 8080 register bytes and
+flags, skips dead PSW restores, and rechecks branch distances after shortening.
+VTL-2 now uses 48 LAHF and 48 SAHF instructions, compared with 32 of each in
+XLT86. Mixed BDOS dispatch chains save flags once across all selector tests.
+The [audit](compare.md) separates earlier adapter costs from these savings.
 
 These application comparisons **do not establish full register, memory or flag
 equivalence**. In particular, effects on both register halves, widened reads/writes,
@@ -143,7 +143,13 @@ in that case; it is not a full comparative CPU validation. No optimization has
 been justified merely by XLT86 producing fewer bytes.
 The [executed sequence classification](compare.md) now adds six full-PSW
 witnesses, native register/memory/flag comparisons and fresh BDOS 6/13 probes.
-Run `tests/xltseq.py` with an optional report path; it uses the same XLT86 override.
+Both fresh translators also run a common 32-PSW test of nested calls, byte
+registers, stack balance and overlapping word stores. WASH and DISK reports
+include execution of the assembled stack setup with both incoming IF states.
+Run `python3 tests/xltseq.py --operands` to add one input for each of 96
+arithmetic and flag operation forms. Both translators matched all 96 result
+bytes. xlt88 matched 96 full PSWs and XLT86 matched 51 on those vectors.
+The script accepts an optional report path and the same XLT86 override.
 
 Reproduce using `tests/vtlbench.py`, `tests/wash.py` and `tests/diskref.py`, each
 with an optional report path. Their shared `tests/xltref.py` runs fresh translation

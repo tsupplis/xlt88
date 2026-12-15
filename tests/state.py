@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as directory:
     source = root / 'input.asm'
     state = root / 'names.sym'
     output = root / 'out.asm'
-    source.write_text("bdos equ 5\nprint equ 9\nstart: lxi d,msg\n mvi c,print\n call bdos\n jmp 0\nmsg: db 'msg$'\n end\n")
+    source.write_text("bdos equ 5\nprint equ 9\nstart: lxi d,msg\n mvi c,print\n call bdos\n jmp 0\nmsg: db 'msg$'\n end start\n")
 
     def run(*options, ok=True, dest=output, src=source):
         result = subprocess.run([str(exe), *options, str(src), str(dest)], capture_output=True)

@@ -57,6 +57,29 @@ negative equ -1
         source.write_text(text.replace('jmp 0108h', 'jmp done'))
         run('--target=' + target)
         assert binary() == numeric
+        for operand in ('108h', 'dest', '$+6', 'finish'):
+            source.write_text(f'dest equ 108h\n inr a\n inr a\n call {operand}\n jmp 0\n' +
+                              ('finish:' if operand == 'finish' else '') + ' ret\n end\n')
+            run('--target='+target)
+            if operand == '108h':
+                direct = binary()
+            else:
+                assert binary() == direct, operand
+        # A named entry may have aliases, comments and constants before code.
+        source.write_text(' jmp first\nfirst:\n; entry\nval equ 4\nsecond: ret\n end\n')
+        run('--target='+target)
+        assert 'jmp $first' in output.read_text()
+        binary()
+        for target_text in ('payload: db 0', 'payload: dw 0', 'payload: ds 1',
+                            'payload:\n; comment\nval equ 4\n db 0', 'payload:'):
+            for branch in ('jmp payload', 'call alias', 'jnz payload+0', 'jmp 103h'):
+                source.write_text(f'alias equ payload\n {branch}\n{target_text}\n end\n')
+                output.write_text('preserve')
+                assert 'instruction boundary' in run('--target='+target, ok=False)
+                assert output.read_text() == 'preserve'
+        source.write_text(' nop\n align 2*2\n rst 1-1\n end\n')
+        run('--target='+target)
+        binary()
     # A v1 file with unknown addresses remains readable; export upgrades it.
     source.write_text('start: nop\n jmp 0\n end\n')
     run('--state-out=' + str(state))
@@ -74,6 +97,10 @@ negative equ -1
     source.write_text('first:\nsecond: nop\n jmp 100h\n end\n')
     assert 'multiple labels' in run(ok=False)
     for source_text, message in [
+        (' jmp typo\n end\n', 'undefined'),
+        (' jmp 101h\n end\n', 'transfer target'),
+        (' jmp 103h\n db 0\n end\n', 'transfer target'),
+        (' rst 2-1\n end\n', 'restart vector'),
         ('aa equ bb\nbb equ aa\n end\n', 'cyclic'),
         ('aa equ missing\n end\n', 'undefined'),
         (' mvi a,1/0\n end\n', 'arithmetic'),

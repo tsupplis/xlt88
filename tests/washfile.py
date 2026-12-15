@@ -76,15 +76,15 @@ with tempfile.TemporaryDirectory() as directory:
             except subprocess.TimeoutExpired:
                 outcomes.append('timed out; no completion claimed')
             assert snapshot()[0] == {'alpha.dat': b'A'*256, 'beta.dat': b'B'*128}
-        if name in ('wasm86', 'wmasm3', 'wdrasm86'):
+        if name != 'wasref':
             assert outcomes == ['completed with matching bytes'] * 2, (name, outcomes)
         report.append(f'| {name} | {outcomes[0]} | {outcomes[1]} |')
     payload = bytes(range(256)) * 256 + bytes(range(128))
-    for name in ('wasm86', 'wmasm3', 'wdrasm86'):
+    for name in ('wnasm', 'wasm86', 'wmasm3', 'wdrasm86'):
         setup(payload=payload)
         execute(name, 'alpha.dat', input=b'CBX', timeout=10)
         assert snapshot() == ({'alpha.dat': payload, 'beta.dat': b'B'*128}, {'alpha.dat': payload}), name
-    report += ['', '513-record copies also pass on ASM86/MASM3/DRASM86; reference timeouts are not equivalence passes.']
+    report += ['', '513-record copies pass on all four emitters. Reference timeouts remain separate.']
 
 assert all(hashlib.sha256(p.read_bytes()).hexdigest() == h for p,h in hashes.items())
 if len(sys.argv) > 1:

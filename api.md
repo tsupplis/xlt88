@@ -29,12 +29,12 @@ References
 | 14 | Select drive | Implemented via native function 14 | Implemented via AH=0Eh; native drive count is not a CP/M status |
 | 15, 16, 22 | Open/close/create | Implemented | Audited private or first-default FCB; safe create probe |
 | 19, 23 | Delete/rename | Implemented; success/missing-file tests | Implemented through native name fields; success/missing/delete-wildcard tests; rename collision execution unverified |
-| 17, 18 | Directory search | Implemented; wildcard/DMA entries/end-of-search tested | Pending: native DOS search-result representation needs translation |
+| 17, 18 | Directory search | Implemented; wildcard/DMA entries/end-of-search tested | Name and first-extent record count. A=L=0 indexes DMA slot zero, FFh means failure or exhaustion |
 | 20, 21 | Sequential read/write | Implemented; translated copies through 260 records, EOF and A=L checks | Audited private or first-default FCB; padded partial-read status handled |
 | 24 | Login vector | Implemented; native BX maps to source HL; low/high bitmap execution checks | Port drive enumeration explicitly |
 | 25 | Current drive | Implemented | Implemented via AH=19h |
 | 26 | Set DMA address | Implemented for the current DMA segment | Implemented via AH=1Ah (DTA) |
-| 27, 31 | Allocation map, disk parameter block | Native ES:BX result emitted and ABI tested; explicit pointer-consumer port review required | Port allocation and geometry consumers to the FAT interface |
+| 27, 31 | Allocation map, disk parameter block | Native ES:BX with automatic ES selection for proven indirect reads | Port allocation and geometry consumers to the FAT interface |
 | 28, 29 | Write-protect drive, read-only vector | Native lowering; zero bitmap executed; stateful protection execution unverified | Port write-protection policy explicitly |
 | 30 | Set file attributes | Native lowering; read-only set/clear and missing file tested; system/archive execution unverified | Port attribute operations explicitly |
 | 32 | Get/set user area | Native lowering and assembly tested; user-state execution unverified | Port user-area naming or directory policy explicitly |
@@ -48,17 +48,30 @@ References
 
 CP/M-86 uses native FCBs: 33 bytes sequential, 36 bytes random (R0–R2 at
 33–35). Byte results map A=L; ordinary calls preserve ES. Functions 27/31
-retain ES:BX and require explicit segment-aware consumer review. Function 6
+return ES:BX. Proven M and LDAX reads use ES across pair increments, XCHG,
+saved pairs and agreeing joins. Review writes, escaped pointers, indirect
+entries, dynamic selectors and calls that lose provenance. Function 6
 adapts FE output; function 13 composes reset/select A/DMA/search. Version and
 OS structures remain native. Unknown/extension selectors pass through with
 warnings; this does not add automatic source-service coverage.
 
 DOS requires audited CP/M FCB uses, never an input-layout assertion. Private
 storage must be dedicated and bounded; safe 33-byte declarations may grow to
-36. Name initialization is supported, arbitrary metadata copies/escapes are
-not. The first default FCB uses native PSP storage; second/default-private
-mixing and incompatible explicit fields remain rejected. Computed memory sees
-native structures. DOS search-result conversion remains pending.
+36. Audited 12-byte name copies allow a literal caller count and optional
+attribute masking. Register-only leaf helpers may return conditionally.
+In programs using private FCBs, every possible function 26 call must load
+DE from a dedicated reservation of at least 128 bytes. A branch that can
+bypass the load invalidates the proof, including during service dispatch.
+The first default FCB uses native PSP storage. Mixing it with private FCBs
+and accessing incompatible fields remain unsupported. Computed addresses
+refer to native memory.
+
+DOS search uses a private FCB and DTA. Function 26 updates the saved DMA
+offset and 13 restores 0080h and cancels the search. Only slot zero is written
+on success, with user zero, an 11-byte name and RC at offset 15. RC counts
+128-byte records rounded up and capped at 128. Other fields are zero.
+Search Next ignores caller DE and retains the pattern. Wildcards follow DOS.
+All-user searches, attributes, later extents and physical allocation need a port.
 
 DOS BDOS 10 uses AH=0Ah and a private buffer: capacities 0..254, count/data
 copied back without CR, caller bounds preserved. Capacity 255 reports an error

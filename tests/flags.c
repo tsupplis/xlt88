@@ -71,6 +71,67 @@ call_cases(void)
 }
 
 static void
+register_cases(void)
+{
+	source_record_t records[] = {
+		{ .statement = { .opcode = "push", .first = "psw" } },
+		{ .statement = { .opcode = "jnc", .first = "join" } },
+		{ .statement = { .opcode = "mov", .first = "M", .second = "E" } },
+		{ .statement = { .label = "join", .opcode = "lxi", .first = "h" } },
+		{ .statement = { .opcode = "pop", .first = "d" } },
+		{ .statement = { .opcode = "mvi", .first = "B" } },
+		{ .statement = { .opcode = "xra", .first = "a" } },
+		{ .statement = { .opcode = "ret" } }
+	};
+	source_program_t source = { .records = records, .count = sizeof(records) / sizeof(*records) };
+	unsigned short *live;
+	assert(live_plan(&source, &live));
+	assert(live[0] == (reg_hl | reg_e | reg_c | flag_carry));
+	assert(live[2] == reg_c);
+	assert(live[6] == live_all);
+	free(live);
+	strcpy(records[2].statement.second, "A");
+	assert(live_plan(&source, &live));
+	assert(live[0] & reg_a);
+	free(live);
+	strcpy(records[1].statement.first, "unknown");
+	assert(live_plan(&source, &live));
+	assert(live[0] == live_all);
+	free(live);
+}
+
+static void
+nested_cases(void)
+{
+	source_record_t records[] = {
+		{ .statement = { .opcode = "sub", .first = "b" } },
+		{ .statement = { .opcode = "call", .first = "outer" } },
+		{ .statement = { .opcode = "xra", .first = "a" } },
+		{ .statement = { .opcode = "ret" } },
+		{ .statement = { .label = "outer", .opcode = "cz", .first = "inner" } },
+		{ .statement = { .opcode = "ret" } },
+		{ .statement = { .label = "inner", .opcode = "ral" } },
+		{ .statement = { .opcode = "ret" } }
+	};
+	source_program_t source = { .records = records, .count = sizeof(records) / sizeof(*records) };
+	unsigned short *live;
+	assert(live_plan(&source, &live));
+	assert(live[0] == (reg_a | reg_bc | reg_de | reg_hl | flag_zero | flag_carry));
+	free(live);
+	strcpy(records[2].statement.opcode, "push");
+	strcpy(records[2].statement.first, "psw");
+	assert(live_plan(&source, &live));
+	assert(live[0] == live_all);
+	free(live);
+	strcpy(records[2].statement.opcode, "xra");
+	strcpy(records[2].statement.first, "a");
+	strcpy(records[6].statement.opcode, "sta");
+	assert(live_plan(&source, &live));
+	assert(live[0] == live_all);
+	free(live);
+}
+
+static void
 flow_cases(void)
 {
 	source_record_t records[] = {
@@ -121,6 +182,8 @@ main(void)
 {
 	flow_cases();
 	call_cases();
+	register_cases();
+	nested_cases();
 	source_record_t records[3] = {0};
 	source_program_t source = { .records = records, .count = 3 };
 	strcpy(records[1].statement.opcode, "push");

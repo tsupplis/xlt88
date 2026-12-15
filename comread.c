@@ -194,6 +194,12 @@ invalid:
 }
 
 static int
+direct_transfer(unsigned op)
+{
+	return op == 0xc3 || op == 0xcd || (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4));
+}
+
+static int
 address_text(const com_image_t *image, unsigned address, char text[32])
 {
 	if (address >= com_origin && address <= image->end) {
@@ -304,9 +310,13 @@ return_adjust(const com_image_t *image, unsigned pc, unsigned nesting, unsigned 
  * straight-line helper using the same literal/stack domain as discovery.
  * This is a candidate summary, requiring the same no-stack-alias review. */
 static int
-inline_target(const com_image_t *image, unsigned pc, unsigned resume, unsigned *advance)
+inline_target(const com_image_t *image, unsigned pc, unsigned resume, unsigned *advance, int *word)
 {
 	com_hint_t state;
+	/* Tags 1 and 2 follow the low and high bytes independently. Only
+	 * accept a cursor popped from the return stack and advanced twice. */
+	unsigned char tag[8] = {0};
+	int cursor = -1, reads = 0, saved = 0, trace = 1;
 	unsigned last = image->end - resume < 64 ? image->end : resume + 64;
 	com_hint_init(&state);
 	state.stack[state.depth++] = (int)resume;
@@ -320,14 +330,35 @@ inline_target(const com_image_t *image, unsigned pc, unsigned resume, unsigned *
 			if (state.depth == 1 && state.stack[0] > (int)resume && state.stack[0] <= (int)last &&
 			    (op == 0xc9 || (destination >= com_origin && (unsigned)destination < image->end))) {
 				*advance = (unsigned)state.stack[0] - resume;
+				*word = op == 0xe9 && trace && saved && *advance == 2 &&
+				    reads == 2 && tag[4] == 2 && tag[5] == 1;
 				return op == 0xc9 ? -2 : destination;
 			}
 			break;
 		}
 		if (op == 0xc3 || op == 0x76 ||
 		    (op >= 0xc0 && ((op & 7) == 0 || (op & 7) == 2 || (op & 7) == 4 || (op & 7) == 7))) break;
-		if (!com_hint_read(&state, image->bytes+pc, image->bytes, resume, last))
+		if (com_hint_read(&state, image->bytes+pc, image->bytes, resume, last)) {
+			unsigned reg = (op >> 3) & 7;
+			if (cursor != reads || reads >= 2 || reg == 4 || reg == 5) trace = 0;
+			else tag[reg] = (unsigned char)++reads;
+		} else {
+			if (op == 0xe1 && cursor == -1) cursor = 0;
+			else if (op == 0x23 && cursor >= 0 && !saved) ++cursor;
+			else if (op == 0xe5 && cursor == 2 && !saved) saved = 1;
+			else if (op == 0xeb && saved) {
+				for (int k = 2; k < 4; ++k) {
+					unsigned char old = tag[k];
+					tag[k] = tag[k+2];
+					tag[k+2] = old;
+				}
+			} else if (op >= 0x40 && op < 0x80 && (op & 7) != 6 && ((op >> 3) & 7) != 6) {
+				unsigned reg = (op >> 3) & 7;
+				if (!saved && (reg == 4 || reg == 5)) trace = 0;
+				tag[reg] = tag[op & 7];
+			} else if (op != 0) trace = 0;
 			com_hint_step(&state, image->bytes+pc);
+		}
 		pc += instruction.width;
 	}
 	return -1;
@@ -354,8 +385,7 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 		while (pc < image->end) {
 			com_instruction_t instruction;
 			unsigned op = image->bytes[pc], width, i, destination = 0;
-			int transfer = op == 0xc3 || op == 0xcd ||
-			    (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4));
+			int transfer = direct_transfer(op);
 			if (image->kind[pc]) {
 				if (!image->width[pc]) image->note[pc] = "control flow enters an instruction operand; resolve overlapping code";
 				else if (image->kind[pc] == 2 || image->kind[pc] == 3) image->note[pc] = "control flow conflicts with inferred data; review the classification";
@@ -428,14 +458,20 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 				unsigned budget = 256;
 				int advance = return_adjust(image, destination, 0, &budget);
 				unsigned skipped = 0;
-				int indirect = inline_target(image, destination, pc+width, &skipped);
+				int word = 0, indirect = inline_target(image, destination, pc+width, &skipped, &word);
 				int inferred = indirect != -1 && advance < 0;
 				if (inferred) advance = (int)skipped;
 				if (advance > 0 && (unsigned)advance <= image->end-pc-width) {
 					unsigned end = pc + width + (unsigned)advance;
-					for (i = pc+width; i < end && !image->kind[i]; ++i) {}
+					for (i = pc+width; i < end && !image->kind[i] && !queued[i]; ++i) {}
 					if (i == end) {
 						for (i = pc+width; i < end; ++i) { image->kind[i] = 2; image->width[i] = 1; }
+						if (word && advance == 2 && ((unsigned)indirect < pc+width || (unsigned)indirect >= end) &&
+						    (!image->kind[indirect] || (image->kind[indirect] == 1 && image->width[indirect]))) {
+							image->kind[end-2] = image->kind[end-1] = 3;
+							image->width[end-2] = 2;
+							image->width[end-1] = 0;
+						}
 						data += (unsigned)advance;
 						image->note[pc] = "callee advances its return address; inline bytes follow and require a native port";
 						if (inferred) image->note[pc] = "candidate inline arguments inferred assuming balanced calls; review continuation and native port";
@@ -598,6 +634,13 @@ read_image(FILE *binary, FILE *map, FILE *draft, source_program_t *source, FILE 
 		if (reference) {
 			char text[32];
 			unsigned address = image->bytes[operand] | (image->bytes[operand+1] << 8);
+			if (!draft && image->kind[pc] == 1 && !image->pointer[pc] &&
+			    address >= com_origin && address <= image->end) {
+				unsigned op = image->bytes[pc];
+				if (address == image->end || (direct_transfer(op) && image->kind[address] != 1)) goto invalid;
+				if ((op == 0x22 || op == 0x2a) &&
+				    (address + 1 >= image->end || image->kind[address+1] == 5)) goto invalid;
+			}
 			if (!address_text(image, address, text)) {
 				if (!draft) goto invalid;
 				image->note[pc] = "address points inside an instruction; numeric operand retained for review";

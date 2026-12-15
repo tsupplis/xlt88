@@ -123,7 +123,10 @@ write_operand(asm_context_t *ctx, const operand_t *item)
 			else if (item->kind == operand_byte_memory) fputs("byte ptr ", out);
 			fprintf(out, ctx->masm ? "[m_%lu]" : ".m_%lu", ++ctx->memory);
 		} else {
-			fputs(item->kind == operand_byte_memory ? "byte ptr [" : "[", out);
+			if (item->use_es && !ctx->masm) fputs("es:", out);
+			if (item->kind == operand_byte_memory) fputs("byte ptr ", out);
+			if (item->use_es && ctx->masm) fputs("es:", out);
+			fputc('[', out);
 			fputs(item->text, out); fputc(']', out);
 		}
 		break;
@@ -240,10 +243,22 @@ write_asm86(void *context, const output_t *event)
 		break;
 	}
 	case output_alignment:
-		if (ctx->relocatable) {
+		if (event->operands[1].value && !ctx->masm) {
+			/* ASM86 and RASM-86 reserve zero bytes with RB and lack DUP.
+			 * Round up one bit at a time using the current offset. */
+			for (long bit = 1; bit < first->value; bit *= 2) {
+				if (ctx->relocatable) {
+					unsigned long number = ++ctx->location_count;
+					fprintf(out, "p_%lu:\n\tif ((p_%lu-x_entry+100h) and %ld) ne 0\n", number, number, bit);
+				} else fprintf(out, "\tif ((offset $) and %ld) ne 0\n", bit);
+				for (long j = 0; j < bit; ++j)
+					fprintf(out, "%s%ld", j % 16 ? "," : "\n\tdb ", event->operands[1].value);
+				fputs("\n\tendif\n", out);
+			}
+		} else if (ctx->relocatable) {
 			unsigned long number = ++ctx->location_count;
 			fprintf(out, "p_%lu:\n\trb ((0-(p_%lu-x_entry+100h)) and %ld)", number, number, first->value - 1);
-		} else if (ctx->masm) fprintf(out, "\tif ((0-($-x_entry+100h)) and %ld)\n\tdb ((0-($-x_entry+100h)) and %ld) dup(0)\n\tendif", first->value - 1, first->value - 1);
+		} else if (ctx->masm) fprintf(out, "\tif ((0-($-x_entry+100h)) and %ld)\n\tdb ((0-($-x_entry+100h)) and %ld) dup(%ld)\n\tendif", first->value - 1, first->value - 1, event->operands[1].value);
 		else fprintf(out, "\trb ((0-(offset $)) and %ld)", first->value - 1);
 		break;
 	case output_comment:
@@ -310,6 +325,9 @@ asmfmt_render(const target_program_t *program, FILE *out, FILE *diagnostics, asm
 				else item->name[used++] = (char)tolower(ch);
 			}
 			item->name[used] = 0;
+			/* RASM-86 reserves the 8087 register names ST0 through ST7. */
+			if (ctx.relocatable && used == 3 && item->name[1] == 't' &&
+			    item->name[2] >= '0' && item->name[2] <= '7') safe = 0;
 			for (k = 0; safe && k + 1 < ctx.count; ++k)
 				if (!strcmp(item->name, ctx.names[k].name)) safe = 0;
 			if (!safe) snprintf(item->name, sizeof(item->name), "q%05lu", (unsigned long)ctx.count);

@@ -174,16 +174,24 @@ ASM
     printf '\022\126\064\000\232\170' > expected.bin
     cmp expected.bin layout.bin
 
-    cat > symbols.80 <<'ASM'
+    cat > datajump.80 <<'ASM'
         jmp cpu
 CPU:    db 'AND', (cPu AND 0ffh), (CPU / 100h)
         dw aLiAs
 ALIAS   equ CPU
         end
 ASM
+    if "$root/xlt88" --target="$target" datajump.80 datajump.asm 2> datajump.err; then
+        exit 1
+    fi
+    grep -F 'transfer target is not an instruction boundary: cpu' datajump.err
+
+    # Keep CPU at 0102h and check the same symbol expressions after a valid RET.
+    sed 's/^CPU:    db/CPU:    ret\
+        db/' datajump.80 > symbols.80
     "$root/xlt88" --target="$target" symbols.80 symbols.asm
     nasm -Werror -f bin symbols.asm -o symbols.bin
-    printf '\353\000AND\002\001\002\001' > expected.bin
+    printf '\353\000\303AND\002\001\002\001' > expected.bin
     cmp expected.bin symbols.bin
 done
 

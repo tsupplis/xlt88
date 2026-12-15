@@ -53,6 +53,12 @@ shared_bdos(const emitter_t *out, const unsigned char *functions, size_t count)
 }
 
 static int
+far_result(long function)
+{
+	return function == 27 || function == 31;
+}
+
+static int
 bdos(const emitter_t *out, long function, unsigned long site)
 {
 	const char *service;
@@ -174,8 +180,8 @@ bdos(const emitter_t *out, long function, unsigned long site)
 		return 0;
 	}
 	/* The segment is part of these results. Restoring the caller's ES would
-	 * destroy the pointer. Do not infer segment overrides for later uses. */
-	if (function == 27 || function == 31) {
+	 * destroy the pointer needed by proven consumers. */
+	if (far_result(function)) {
 		instruction(out, "int", value(operand_interrupt, 0xe0), no_operand);
 		emit(out, output_comment, service, no_operand, no_operand);
 		return bdos_far_result;
@@ -230,9 +236,11 @@ stack_segment(const emitter_t *out)
 
 const backend_t cpm86_backend = {
 	.name = "cpm86",
+	.memory_limit = 6,
 	.bdos = bdos,
 	.exit_program = exit_program,
 	.stack_segment = stack_segment,
 	.native_bdos = native_bdos,
-	.shared_bdos = shared_bdos
+	.shared_bdos = shared_bdos,
+	.far_result = far_result
 };

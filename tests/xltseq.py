@@ -16,15 +16,101 @@ from xltref import legacy_text
 
 def translated_pair(work, source):
     command, build, execute = runner(work, 'cpm86')
-    (work/'probe.asm').write_bytes(legacy_text(source))
+    common = legacy_text(source)
+    (work/'probe.asm').write_bytes(common)
     log = command([os.environ.get('XLT86', 'cpm_xlt86'), 'probe'])
     assert b'Translate-86' in log and b'Number of Errors:' not in log, log
     log = command([assembler, 'probe'])
     assert b'NUMBER OF ERRORS:   0' in log and b'ERROR NO:' not in log, log
     command([gencmd, 'probe', '8080'])
     old = execute('probe').strip()
-    build('new', source, 'asm86')
+    build('new', common, 'asm86')
     return old, execute('new').strip()
+
+
+def state_probe(work, report):
+    """Compare a full source-state snapshot on every legal incoming PSW."""
+    psws = [s | 2 for s in range(256) if not s & ~0xd5]
+    source = """ org 100h
+ lxi h,0
+ dad sp
+ shld oldsp
+ lxi h,table
+again: shld before
+ mov e,m
+ mvi d,55h
+ push d
+ pop psw
+ lxi b,0a53ch
+ lxi d,0c36ah
+ push psw
+ call outer
+ pop psw
+ push psw
+ shld shadow
+ shld shadow+1
+ cpi 55h
+ jnz failed
+"""
+    for reg, value in zip('bcde', (0xa5, 0x3c, 0xc3, 0x6a)):
+        source += f' mov a,{reg}\n cpi {value}\n jnz failed\n'
+    # Overlapping word stores exercise both address parities. The expected
+    # bytes come from the original pointer, independent of the two layouts.
+    for address, reg in [('before', 'l'), ('before+1', 'h'), ('shadow', 'l'),
+                         ('shadow+1', 'l'), ('shadow+2', 'h')]:
+        source += f' lda {address}\n cmp {reg}\n jnz failed\n'
+    source += """ pop b
+ mov a,b
+ cpi 55h
+ jnz failed
+ mov a,c
+ cmp m
+ jnz failed
+ lda guard
+ cpi 165
+ jnz failed
+ lda lastby
+ cpi 90
+ jnz failed
+ inx h
+ mov a,m
+ cpi 255
+ jnz again
+ lhld oldsp
+ xchg
+ lxi h,0
+ dad sp
+ mov a,h
+ cmp d
+ jnz failed
+ mov a,l
+ cmp e
+ jnz failed
+ lxi d,good
+ jmp print
+failed: lxi d,bad
+print: mvi c,9
+ call 5
+ jmp 0
+outer: call inner
+ ret
+inner: xra a
+ ret
+oldsp: ds 2
+before: ds 2
+guard: db 165
+shadow: ds 3
+lastby: db 90
+good: db 'OK$'
+bad: db 'FAIL$'
+table:
+"""
+    for i in range(0, len(psws), 8):
+        source += ' db '+','.join(map(str, psws[i:i+8]))+'\n'
+    old, new = translated_pair(work, source+' db 255\n end\n')
+    assert old == new == b'OK', (old, new)
+    report += ['Both fresh translations passed all 32 PSWs across nested calls, '
+               'A/B/C/D/E/H/L, balanced SP and overlapping word stores with two guard bytes.', '']
 
 
 def source_probes(work, report):
@@ -50,6 +136,41 @@ def source_probes(work, report):
         fmt = lambda pair: f'{pair[0]:02X}/{pair[1]:02X}'
         report.append(f'| {op} {form}, {values} | {fmt(expected)} | {fmt(observed)} | {fmt(expected)} |')
     report += ['', 'Expected values use the existing 8080 reference model. These are six witnesses, not exhaustive CPU coverage.', '']
+
+
+def operand_probes(work, report):
+    """One identical-input witness per CPU operand form, including PSW."""
+    from cpufinal import groups
+    counts = {}
+    report += ['| Operation | Operand forms | XLT86 matches | xlt88 matches |',
+               '| --- | ---: | ---: | ---: |']
+    differences = []
+    forms = [(op, form) for op, form, _ in groups()] + [('daa', '')]
+    for op, form in forms:
+        # Set bit 3, exercise incoming carry and keep AF clear for the
+        # emulator's rotate limitation. The CPU matrix checks both AF states.
+        values = (0x98, 0x98 if form == 'a' else 1, 3)
+        expected = reference(op, *values)
+        source = fixture(op, form, [values])
+        old, new = translated_pair(work, source)
+        assert new == b'OK', (op, form, expected, new)
+        row = counts.setdefault(op, [0, 0])
+        row[0] += 1
+        row[1] += old == b'OK'
+        if old != b'OK':
+            assert re.fullmatch(rb'0000[0-9A-F]{4}', old), (op, form, old)
+            actual = tuple(bytes.fromhex(old[4:].decode()))
+            differences.append((op, form, expected, actual))
+    for op, (total, passed) in counts.items():
+        report.append(f'| {op} | {total} | {passed} | {total} |')
+    n = len(forms)
+    report += [f'| Total | {n} | {n-len(differences)} | {n} |', '',
+               'One vector per form with A=98h, operand=01h (A aliases itself), PSW=03h. '
+               'Unary operations use A as the initial byte. Each test checks the result and PSW.', '']
+    for op, form, expected, actual in differences:
+        report.append(f'- {op} {form} expected {expected[0]:02X}/{expected[1]:02X}, '
+                      f'XLT86 returned {actual[0]:02X}/{actual[1]:02X}.')
+    report.append('')
 
 
 def contract_probes(work, report):
@@ -196,12 +317,16 @@ def main():
               'Native excerpts and fresh source probes are deliberately distinguished.', '']
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
+        state_probe(work, report)
         source_probes(work, report)
+        if '--operands' in sys.argv[1:]:
+            operand_probes(work, report)
         native_probes(work, report)
         contract_probes(work, report)
     result = '\n'.join(report)+'\n'
-    if len(sys.argv) > 1:
-        Path(sys.argv[1]).write_text(result)
+    paths = [arg for arg in sys.argv[1:] if arg != '--operands']
+    if paths:
+        Path(paths[0]).write_text(result)
     print(result)
 
 

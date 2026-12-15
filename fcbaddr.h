@@ -10,6 +10,7 @@ typedef struct fcb_address {
 	size_t definition;
 } fcb_address_t;
 
+int fcb_entry(const source_program_t *, size_t);
 int fcb_address_before(const source_program_t *, size_t, fcb_address_t *);
 
 #endif

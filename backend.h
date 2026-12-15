@@ -8,14 +8,17 @@ typedef enum bdos_result {
 	bdos_unsupported = 0,
 	bdos_lowered = 1,
 	bdos_far_result = 2,
-	bdos_buffered_result = 3
+	bdos_buffered_result = 3,
+	bdos_name_result = 4
 } bdos_result_t;
 
 /* Hooks borrow the output builder. They emit typed events, not assembly text. */
+typedef int (*bdos_emit_t)(const emitter_t *, long function, unsigned long site);
+
 typedef struct backend {
 	const char *name;
 	/* Return a bdos_result_t; far results require a caller diagnostic. */
-	int (*bdos)(const emitter_t *, long function, unsigned long site);
+	bdos_emit_t bdos;
 	void (*exit_program)(const emitter_t *);
 	/* If present, emit segment selection immediately before the CPU layer
 	 * emits MOV SP; no intervening instructions may be inserted. */
@@ -30,6 +33,13 @@ typedef struct backend {
 	 * The caller retains guards/fallback. The hook must preserve the selector
 	 * and provide the same results/diagnostics as each individual lowering. */
 	int (*shared_bdos)(const emitter_t *, const unsigned char *, size_t count);
+	/* True for selectors returning an address in ES:BX through a direct call. */
+	int (*far_result)(long);
+	/* Optional per-program support. Emit shared code/data after the header
+	 * and return the service emitter for this translation only. */
+	bdos_emit_t (*prepare)(const emitter_t *, const unsigned char used[256]);
+	/* Base-page word used as the upper memory bound. Zero disables it. */
+	long memory_limit;
 } backend_t;
 
 extern const backend_t msdos_backend;
