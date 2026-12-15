@@ -11,6 +11,7 @@ void
 regions_destroy(region_plan_t *plan)
 {
 	free(plan->order);
+	free(plan->sites);
 	memset(plan, 0, sizeof(*plan));
 }
 

@@ -73,6 +73,11 @@ with tempfile.TemporaryDirectory() as directory:
             assert b'\r\n42\r\n' in binary_result and b'\r\n777\r\n' in binary_result
             assert binary_result.count(b'\r\n579\r\n') == 15 and path.read_bytes() == program
             if target == 'cpm86' and flavor == 'asm86':
+                build('vsplit', source.read_bytes(), 'asm86', compact=True)
+                assert run('vsplit', input=script, console=True) == result
+                assert run('vsplit', path.name, input=b'?=777\r>=\r', console=True) == source_result
+                assert path.read_bytes() == program
+                print('VTL compact console and file transcripts passed', flush=True)
                 fresh_result = run(fresh, path.name, input=b'?=777\r>=\r', console=True)
                 assert fresh_result == run(same, path.name, input=b'?=777\r>=\r', console=True)
                 assert fresh_result == source_result

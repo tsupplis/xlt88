@@ -35,16 +35,9 @@ label(const emitter_t *out, const char *name, unsigned long site)
 	emit(out, output_internal_definition, name, value(operand_immediate, site), no_operand);
 }
 
-void
-reset_disks(const emitter_t *out, reset_call_t native_call, int extended_fcb,
-    unsigned long site)
+static void
+buffer(const emitter_t *out, int extended_fcb)
 {
-	static const char *const saved[] = {"cx", "dx", "si", "es"};
-	for (size_t i = 0; i < sizeof(saved) / sizeof(*saved); ++i)
-		step(out, "push", operand(operand_register, saved[i]), no_operand);
-	/* CALL/POP supplies a relocatable DS offset without assembler-specific
-	 * address syntax. The skipped bytes are a native FCB and search buffer. */
-	branch(out, "call", "rstdata", site);
 	if (extended_fcb) {
 		/* Include native hidden/system files in DOS's name search. */
 		emit(out, output_data_bytes, NULL, literal("255,0,0,0,0,0,6"), no_operand);
@@ -58,8 +51,33 @@ reset_disks(const emitter_t *out, reset_call_t native_call, int extended_fcb,
 	emit(out, output_line_end, NULL, no_operand, no_operand);
 	emit(out, output_reserve_bytes, NULL, literal("149"), no_operand);
 	emit(out, output_line_end, NULL, no_operand, no_operand);
+}
+
+void
+reset_storage(const emitter_t *out, unsigned long site)
+{
 	label(out, "rstdata", site);
-	step(out, "pop", operand(operand_register, "si"), no_operand);
+	buffer(out, 0);
+}
+
+static void
+reset(const emitter_t *out, reset_call_t native_call, int extended_fcb, int split,
+    unsigned long site)
+{
+	static const char *const saved[] = {"cx", "dx", "si", "es"};
+	for (size_t i = 0; i < sizeof(saved) / sizeof(*saved); ++i)
+		step(out, "push", operand(operand_register, saved[i]), no_operand);
+	if (split) {
+		step(out, "mov", operand(operand_register, "si"),
+		    ((operand_t){ .kind = operand_internal_label, .text = "rstdata", .value = site }));
+	} else {
+		/* In the overlapping model, the return offset addresses the
+		 * skipped FCB and search buffer through DS. */
+		branch(out, "call", "rstdata", site);
+		buffer(out, extended_fcb);
+		label(out, "rstdata", site);
+		step(out, "pop", operand(operand_register, "si"), no_operand);
+	}
 	native_call(out, 13);
 	step(out, "mov", operand(operand_register, "dx"), value(operand_immediate, 0));
 	native_call(out, 14);
@@ -82,4 +100,16 @@ reset_disks(const emitter_t *out, reset_call_t native_call, int extended_fcb,
 	step(out, "mov", operand(operand_register, "bl"), operand(operand_register, "al"));
 	for (size_t i = sizeof(saved) / sizeof(*saved); i; --i)
 		step(out, "pop", operand(operand_register, saved[i - 1]), no_operand);
+}
+
+void
+reset_disks(const emitter_t *out, reset_call_t call, int extended, unsigned long site)
+{
+	reset(out, call, extended, 0, site);
+}
+
+void
+reset_compact(const emitter_t *out, reset_call_t call, unsigned long site)
+{
+	reset(out, call, 0, 1, site);
 }

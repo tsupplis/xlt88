@@ -45,8 +45,13 @@ unsupported intermediate word wrapping in division/shifts/comparisons rejects.
 
 ## RMAC
 
-Uses MAC expansion. Default CSEG; repeated CSEG/DSEG preserve section order,
-then code precedes data at 0100h. Absolute-only ASEG uses common layout rules.
+Uses MAC expansion. The default section is CSEG. Repeated CSEG/DSEG switches
+preserve order within each section. Flat output places code before data
+starting at 0100h. Absolute-only ASEG uses the flat layout rules.
+With [compact CP/M-86 output](design.md#compact-memory-model), explicit
+CSEG and DSEG resume at independent offsets, including DB/DW/DS in CSEG.
+Modules without section declarations use automatic placement. ASEG requires
+flat output.
 NAME is metadata; PUBLIC must resolve locally, with six-character collision
 checks. Relocatable+absolute and matching-section subtraction are supported.
 No REL linking, EXTRN/COMMON, phase directives, mixed absolute/relocatable

@@ -103,9 +103,14 @@ begin: lxi d,message
  mvi c,9
  call 5
  jmp 0
+pad: ds 128
+ dseg
+where: dw pad
  end start
 """, 'rmac')
     assert b'INCODE' in code and b'INCODE' not in data and data[256:263] == b'INDATA$'
+    pad = int.from_bytes(data[263:265], 'little')
+    assert pad > 6 and code[pad:pad+128] == bytes(128), (pad, len(code))
     assert execute('csdata', timeout=5).strip() == b'INDATA'
     print('3A: RMAC sections, independent origins, offsets, BSS and execution passed', flush=True)
 
@@ -149,13 +154,62 @@ msg: db 'LARGE$'
  jmp 0
 buf: db 1
  ds $-buf
- msgsize equ 7
+msgsize equ 7
  ds 62799-2-msgsize
 msg: db 'BOUNDS$'
  end
 """)
     assert len(data) == 63056 and data[-8:] == b'BOUNDS$\0'
     assert execute('limit', timeout=5).strip() == b'BOUNDS'
+
+    code, data = compact('page', """ org 100h
+ mvi h,buf shr 8
+ mvi l,buf and 0ffh
+ mov e,m
+ mvi c,2
+ call 5
+ jmp 0
+ org 800h
+ ds 7
+buf: db 'V'
+ end
+""")
+    assert data[0x807] == ord('V') and execute('page', timeout=4).strip() == b'V'
+    printer = """show: xthl
+loop: mov a,m
+ inx h
+ ani 7fh
+ jz done
+ mov e,a
+ push h
+ mvi c,2
+ call 5
+ pop h
+ jmp loop
+done: xthl
+ ret
+"""
+    inline = """ org 100h
+ lxi h,1234h
+ mvi a,'K'
+ sta msg+1
+ call show
+msg: db 'O?'
+ db 0
+ mov a,l
+ cpi 34h
+ jnz exit
+ call show
+ db '!',0
+exit: jmp 0
+""" + printer + ' end\n'
+    code, data = compact('inline', inline)
+    assert b'O?' in data and execute('inline', timeout=4).strip() == b'OK!'
+    for bad in (inline.replace(' db 0', ' db 1'), inline.replace(' db 0', ' db 0,1'),
+                inline.replace(' inx h', ' dcx h'), inline.replace('exit: jmp 0', 'exit: jmp show'),
+                inline.replace(' mov a,m', ' mov m,a')):
+        translate('badmsg', bad, fail=b'compact')
+    print('3C: fixed page, pointer bytes, writable inline messages and HL preservation passed')
 
     for i, (src, reason) in enumerate((
         (' nop\nmsg: db 1\n jmp 0', b'fall'),
@@ -166,13 +220,14 @@ msg: db 'BOUNDS$'
         (' lxi h,1234h\n mov a,m\n jmp 0', b'address'),
         ('again: jmp 0\nsize: dw size-again', b'segment'),
         (' lda 345h\n jmp 0', b'address'),
-        (' jmp 0\n org 200h\nbytes: db 1', b'org'),
+        (' jmp 0\n org 200h\n nop', b'org'),
+        (' jmp 0\n ds 500\n org 200h\nbytes: db 1', b'org'),
         (' jmp 0\nbytes: ds 65281', b'segment'),
         (' jmp 0\nbytes: ds 65280', b'segment'),
         (' jmp 0\nbytes: ds 62800', b'segment'),
         (' jmp 0\nbytes: ds 62847', b'segment'),
         (' jmp 0\n'+' daa\n'*1300, b'segment'),
-        (' mvi c,13\n call 5\n jmp 0', b'inline'),
+        (' xthl\n ret', b'xthl'),
         (' pchl', b'pchl'),
     )):
         translate('bad'+str(i), ' org 100h\n'+src+'\n end\n', fail=reason)

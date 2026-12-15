@@ -25,6 +25,31 @@ and OS are never inferred from extensions. Use `./xlt88 --help` for all options.
 Readers: asm80, m80, mac, rmac, com. Emitters: nasm, asm86, masm3, drasm86, asm80.
 For NASM CP/M output, assemble a flat binary then use bin2cmd to create a CMD.
 
+### Separate CP/M-86 code and data
+
+The default `--model=8080` keeps code and data together. Use
+`--model=compact` for text input targeting CP/M-86 with ASM86. Run GENCMD
+**without** its `8080` argument so the loader receives two groups.
+
+```sh
+./xlt88 --target=cpm86 --model=compact examples/hello.asm hello.a86
+cpm86_asm86 hello
+cpm86_gencmd hello
+```
+
+Code starts at CS:0000h. Data starts at DS:0100h after the base page.
+Explicit RMAC CSEG/DSEG declarations take precedence. For unmarked
+source, instructions go to code and DB, DW and DS go to data. A single
+initial ORG 100h is allowed. Each group is limited to 63,056 bytes,
+including padding, the data base page and a final initialized data byte.
+The combined size can exceed 64 KiB.
+
+Review indirect pointers and any code that reads its own instructions
+or return addresses before using compact mode. The translator rejects
+known unsafe patterns, including inline arguments after CALL, PCHL,
+XTHL and service helpers that rely on shared code and data.
+See the [layout contract and limits](design.md#compact-memory-model).
+
 The default DOS translation audits in-place file control blocks (FCBs).
 For reviewed sequential programs that manipulate their own CP/M FCBs,
 use separate DOS storage. For example, the unchanged WASH15 source builds with
@@ -105,7 +130,7 @@ all four emitters. Complex COM files still need substantial review. See [COM lim
 
 ## xlt88 versus XLT86
 
-XLT86 is stronger in optimization controls and memory-model choices. xlt88 is
+XLT86 offers more optimization and segment controls. xlt88 is
 stronger in integrated macro reading, DOS targeting and assembler choice.
 “Not provided” is different from “implemented but not yet usable”.
 
@@ -113,7 +138,7 @@ stronger in integrated macro reading, DOS targeting and assembler choice.
 | --- | --- | --- | --- |
 | Optimization analysis | Global register/flag liveness | Byte-register and flag liveness, bounded direct-call summaries, branch shortening and targeted OS/FCB analyses | **XLT86: smaller instruction streams in the three measured cases**; semantic and speed superiority are not established |
 | Optimization controls and inspection | Block traces and return-flag assumptions | `--opt-report` lists decisions, reasons and local byte estimates | xlt88 explains generated code. XLT86 also offers return-contract controls |
-| Memory models | Overlapping 8080 model, compact model and segment controls | Shared 8080-model layout; RMAC sections flattened; no compact-model output | **XLT86** for separate code/data layouts |
+| Memory models | Overlapping 8080 model, compact model and segment controls | Flat by default. CP/M-86 ASM86 can split explicit RMAC sections or infer code and data | Both support compact layouts. **XLT86** offers more segment controls |
 | Macro programs | Requires externally expanded macro/repeat source | Built-in M80/MAC/RMAC expansion within documented subsets | **xlt88**: fewer preparation steps; unsupported dialect semantics must fail |
 | DOS targeting | No DOS backend documented | 27/39 source BDOS functions mapped to DOS, including directory names and first-extent counts | **xlt88**: a capability XLT86 does not provide; incomplete coverage remains |
 | Assembler choice | ASM86 output | NASM, ASM86, MASM 3, RASM-86 | **xlt88**: four usable toolchains |

@@ -46,6 +46,9 @@ typedef struct backend {
 	int (*sequential_call)(const emitter_t *, long, unsigned long site, unsigned slot);
 	/* Maximum supported bytes per compact group. Zero disables this model. */
 	long compact_limit;
+	/* Return nonzero when a service needs a private DS buffer. Emit the
+	 * code at the call and its storage once per site at the start of DS. */
+	int (*split_service)(const emitter_t *, long function, unsigned long site, int data);
 } backend_t;
 
 extern const backend_t msdos_backend;

@@ -41,9 +41,12 @@ with tempfile.TemporaryDirectory() as directory:
         report.append(f'- {case}: passed; fixture files unchanged.')
         print('WASH reference', case, 'passed', flush=True)
     fresh, same = fresh_compare(work, source, 'm80', 'wash', report)
+    build('wsplit', source.read_bytes(), 'asm86', dialect='m80', compact=True)
     for case, argument, keys, token in cases:
-        for name in (fresh, same):
+        for name in (fresh, same, 'wsplit'):
             assert execute(name, argument, input=keys, console=True) == baseline[case], (name, case)
+            assert all((work / path).read_bytes() == data for path, data in contents.items())
+    print('WASH compact 5/5 transcripts passed', flush=True)
     report += ['Fresh XLT86 explicit port and identical-input xlt88 match all five reference transcripts.', '']
     report += ['', '## Unchanged-source translation', '',
                f'Reference CMD: {reference_size} bytes. Sizes include container/padding; they are not instruction counts.', '',

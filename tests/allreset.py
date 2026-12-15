@@ -62,13 +62,16 @@ with tempfile.TemporaryDirectory() as directory:
     (work / 'input.dat').write_bytes(b'Z' * 128)
     for target in ('cpm86', 'msdos'):
         _, build, execute = runner(work, target)
-        for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+        flavors = ('nasm', 'asm86', 'masm3', 'drasm86')
+        for flavor in flavors + (('compact',) if target == 'cpm86' else ()):
             for name, expected in ((None, 0), ('ordinary.dat', 0), ('$flag.dat', 255)):
                 for old in ('ordinary.dat', '$flag.dat'):
                     (work / old).unlink(missing_ok=True)
                 if name:
                     (work / name).write_bytes(b'unchanged')
-                build('allreset', source.replace('EXPECT', str(expected)), flavor)
+                split = flavor == 'compact'
+                build('allreset', source.replace('EXPECT', str(expected)),
+                      'asm86' if split else flavor, compact=split)
                 output = execute('allreset', 'input.dat')
                 assert b'RESET OK' in output, (target, flavor, name, output)
                 assert (work / 'input.dat').read_bytes() == b'Z' * 128

@@ -7,6 +7,7 @@ CLOSED applies to the documented contract; reopen for defects or agreed scope.
 | Parser → translator → emitter | CLOSED modular interfaces |
 | ASM80 / M80 / MAC | CLOSED source subsets; inputs.md |
 | RMAC | CLOSED single-module contract; no REL linking |
+| Compact CP/M-86 CMD | Implemented for ASM86 text translation with explicit RMAC sections or inferred code/data. [Limits and regression](design.md#compact-memory-model) |
 | 8080 instructions | CLOSED native translation; RST 0 exits, RST 1–7 require monitor ports |
 | NASM / ASM86 / MASM 3 / RASM-86 | CLOSED, both targets |
 | Normalized 8080 output / text formats | CLOSED; macro expansion, names and round trips |

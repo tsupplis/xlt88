@@ -7,7 +7,7 @@
  * while the shared layout pass later evaluates the concrete placed values. */
 int
 relocation_symbol(const source_program_t *source, const unsigned char *sections,
-    const char *name, unsigned depth)
+    const char *name, int compact, unsigned depth)
 {
 	for (size_t i = 0; i < source->count; ++i) {
 		const statement_t *stmt = &source->records[i].statement;
@@ -20,7 +20,7 @@ relocation_symbol(const source_program_t *source, const unsigned char *sections,
 		if (tree && tree->kind == expr_binary && tree->op == expr_and &&
 		    tree->right->kind == expr_integer && tree->right->integer == 65535)
 			value = tree->left;
-		int type = relocation_type(source, sections, value, i, depth + 1);
+		int type = relocation_type(source, sections, value, i, compact, depth + 1);
 		expr_destroy(tree);
 		return type;
 	}
@@ -29,19 +29,27 @@ relocation_symbol(const source_program_t *source, const unsigned char *sections,
 
 int
 relocation_type(const source_program_t *source, const unsigned char *sections,
-    const expr_t *tree, size_t record, unsigned depth)
+    const expr_t *tree, size_t record, int compact, unsigned depth)
 {
 	int left, right;
 	if (!tree || depth > 64) return -1;
 	if (tree->kind == expr_integer || tree->kind == expr_string) return 0;
 	if (tree->kind == expr_location) return sections[record];
-	if (tree->kind == expr_symbol) return relocation_symbol(source, sections, tree->text, depth + 1);
-	left = relocation_type(source, sections, tree->left, record, depth + 1);
+	if (tree->kind == expr_symbol) return relocation_symbol(source, sections, tree->text, compact, depth + 1);
+	left = relocation_type(source, sections, tree->left, record, compact, depth + 1);
 	if (left < 0) return -1;
 	if (tree->kind == expr_unary) return left == 0 ? 0 : -1;
-	right = relocation_type(source, sections, tree->right, record, depth + 1);
+	right = relocation_type(source, sections, tree->right, record, compact, depth + 1);
 	if (right < 0) return -1;
 	if (tree->kind == expr_list) return left || right ? 1 : 0;
+	/* Native ASM86 can extract bytes and page-align a relocated DS
+	 * offset. Keep RMAC object-expression checks strict. */
+	if (compact && left == section_data && tree->right->kind == expr_integer) {
+		long n = tree->right->integer;
+		if (tree->op == expr_and && n == 0xff00) return section_data;
+		if ((tree->op == expr_and && n == 255) || (tree->op == expr_right && n == 8) ||
+		    (tree->op == expr_divide && n == 256)) return 0;
+	}
 	if (tree->op == expr_plus) return left && right ? -1 : left + right;
 	if (tree->op == expr_minus) return !right ? left : left == right ? 0 : -1;
 	return !left && !right ? 0 : -1;

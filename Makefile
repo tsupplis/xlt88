@@ -1,6 +1,6 @@
 PROG =	xlt88
 OBJS = comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
-	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o compact.o
+	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o compact.o inldata.o
 PYTHON = python3
 
 all: ${PROG}
@@ -141,10 +141,10 @@ dialect.o: expr.h
 
 osrecog.o: symbols.h
 
-trans.o regions.o compact.o: regions.h
-regions.o compact.o: symbols.h dialect.h expr.h
-compact.o: flow.h
-regions.o compact.o: target.h emitter.h
+trans.o regions.o compact.o inldata.o: regions.h
+regions.o compact.o inldata.o: symbols.h dialect.h expr.h
+compact.o inldata.o: flow.h
+regions.o compact.o inldata.o: target.h emitter.h
 comread.o storage.o: dialect.h
 rmac.o: symbols.h expr.h
 

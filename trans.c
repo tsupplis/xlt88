@@ -31,6 +31,7 @@ typedef struct translation {
 	FILE *diagnostics;
 	const backend_t *target;
 	bdos_emit_t service;
+	compact_site_t *site;
 	statement_t statement;
 	const symbol_table_t *symbols;
 	const source_program_t *source;
@@ -1336,6 +1337,11 @@ native_service(translation_t *ctx, long function)
 		ctx->target->exit_program(ctx->out);
 		return;
 	}
+	if (ctx->site && ctx->target->split_service &&
+	    ctx->target->split_service(ctx->out, function, ctx->source_line, 0)) {
+		ctx->site->service = function;
+		return;
+	}
 	if (ctx->fcb_call && ctx->target->sequential_call)
 		result = ctx->target->sequential_call(ctx->out, function, ctx->source_line, ctx->fcb_call);
 	else result = ctx->fcb_call && ctx->target->file_call ?
@@ -1542,6 +1548,11 @@ transfer(translation_t *ctx, int tail)
 static void
 call(translation_t *ctx)
 {
+	if (ctx->site && ctx->site->message) {
+		instruction(ctx->out, "mov", reg("si"), ((operand_t){
+		    .kind = operand_internal_label, .text = "msg", .value = ctx->site->message }));
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	}
 	if (ctx->inverted_ac) {
 		long target = ctx->source->bindings[ctx->source_line - 1].target;
 		instruction(ctx->out, "call", operand(operand_internal_label, "acall"),
@@ -1742,6 +1753,16 @@ jpo(translation_t *ctx)
 static void
 xthl(translation_t *ctx)
 {
+	if (ctx->site && ctx->site->exchange) {
+		/* The caller supplied DS:SI. Leave the real CS return offset
+		 * on the stack and preserve HL for the duration of the loop. */
+		if (ctx->site->exchange > 0) {
+			instruction(ctx->out, "push", reg("bx"), no_operand);
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			instruction(ctx->out, "mov", reg("bx"), reg("si"));
+		} else instruction(ctx->out, "pop", reg("bx"), no_operand);
+		return;
+	}
 	instruction(ctx->out, "pop", reg("si"), no_operand);
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "xchg", reg("bx"), reg("si"));
@@ -1948,6 +1969,8 @@ data_items(translation_t *ctx, output_kind_t kind)
 static void
 db(translation_t *ctx)
 {
+	if (ctx->site && ctx->site->message)
+		emit(ctx->out, output_internal_definition, "msg", value(operand_immediate, ctx->site->message), no_operand);
 	data_items(ctx, output_data_bytes);
 }
 
@@ -2179,6 +2202,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		goto cleanup;
 	}
 	ctx->regions_sorted = regions.reordered;
+	ctx->origin_seen = target->compact;
 	ctx->live_after = live;
 	ctx->live_before = entry;
 	ctx->redundant = redundant;
@@ -2198,9 +2222,16 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		if (target->compact && position == regions.code_count) {
 			if (ctx->inverted_ac) repair_ac(ctx, 1);
 			emit(ctx->out, output_data_segment, NULL, no_operand, no_operand);
+			/* Keep service storage before user data. Programs often
+			 * use the end of their final DS as a free-memory pointer. */
+			target->source_line = 0;
+			for (size_t j = 0; j < program->count; ++j)
+				if (regions.sites[j].service)
+					backend->split_service(ctx->out, regions.sites[j].service, j + 1, 1);
 		}
 		if (position == regions.count) break;
 		i = regions.order[position];
+		ctx->site = regions.sites ? &regions.sites[i] : NULL;
 		const source_record_t *record = &program->records[i];
 		ctx->source_line = record->line;
 		target->source_line = record->line;

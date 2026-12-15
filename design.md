@@ -26,6 +26,7 @@ is immutable and may be lowered independently for both OS targets.
 | norm8080: emit_named_8080 | Borrow source/symbols; emit normalized CP/M ASM source |
 | flow / farptr | Per-record successors and conservative ES read selection from backend result contracts |
 | osrecog / flags / regions / fcb* | Owned conservative analysis plans; flags consumes flow; no application-name rules |
+| compact | Check segment references, plan stable code/data order and bound each emitted group |
 | trans: lower_named | Borrow source/symbols/backend; build owned target_program_t |
 | cpm86/msdos/reset/conbuf | Native service ABI and stack/buffer adapters |
 | target/shrink | Copy events/expressions, prove branch bounds, replay via target_write |
@@ -190,25 +191,38 @@ Use 8.3 filenames, lowercase underscore names and `_t` typedef suffixes.
 Keep ownership/interfaces explicit. Comment ABI, flags and non-obvious proofs.
 OS semantics belong in backends; assembler syntax belongs in emitters.
 
-## Compact memory model feasibility
+## Compact memory model
 
-Today code, data and a local stack share one 64 KiB address space. A
-compact CP/M-86 CMD can give code and data independent 16-bit offsets,
-leaving more data space when translation expands the code.
-[XLT86's C option](https://archive.computerhistory.org/resources/access/text/2016/12/102762492-05-01-acc.pdf#page=8)
-supports this layout.
+`--model=compact` selects separate CP/M-86 CMD groups for text input
+and ASM86 output. The default `--model=8080` retains flat layout.
+The CP/M-86 backend supplies the group size limit. ASM86 starts CSEG at
+0000h and DSEG at 0100h. GENCMD must run without the 8080 argument.
 
-A temporary ASM86 experiment split the generated Hello program, placed
-code at 0000h and data at 0100h, and ran GENCMD without the 8080 argument.
-The program printed only when CS differed from DS. A flat control stayed
-silent. Both split versions printed the greeting under emu2, including one
-with a jump to 9000h and the string at DS:8100h. Its CMD declared 36,912
-code bytes and 33,056 data bytes including gaps. This tested the toolchain.
-xlt88 still produces flat output.
+The reader retains explicit RMAC section identity across switches. Otherwise
+the placement pass assigns instructions to CS and DB/DW/DS to DS. Standalone
+labels and ALIGN follow the next object. EQU with $ observes the current
+section. A stable partition preserves the order within each group. The
+original 8080 addresses remain available for control flow and diagnostics.
+ASM86 resolves the native offsets, including DW pointers and same-section
+differences. Direct memory references require a data address or a base-page
+constant. Control transfers require code or a recognized system entry.
 
-The smallest proposed implementation would preserve explicit RMAC CSEG
-and DSEG through layout, relocation and ASM86 emission for CP/M-86.
-Keep flat output as the default. Reject ambiguous pointers and inline
-messages until the segment of each load is known. For example, WASH15
-uses XTHL to read text following a CALL. The saved return address points
-into CS, while an ordinary data load uses DS. DOS COM would stay flat.
+After branch shortening, xlt88 sums conservative instruction sizes and
+alignment padding. It evaluates reservations using previously placed data
+labels. Unknown sizes and groups over 63,056 bytes are rejected. This
+is a conservative toolchain limit. In local GENCMD 1.1N probes a 63,104-byte
+data group produced a 256-byte file despite the larger header declaration.
+The final DB 0 anchors the entire DSEG, including trailing reserved storage.
+CSEG also gets an anchor when it ends in a reservation or alignment.
+Without that byte GENCMD can omit the reservation.
+
+The checks cover direct references and selected indirect uses, including
+an immediately dereferenced LHLD from a DW table. Review pointers carried
+across control flow, dynamically built addresses and stack conventions.
+Inline data after a call, PCHL, XTHL, fixed regions, ASEG and generated
+writable inline service storage require a port or flat layout. For example,
+WASH15 uses XTHL to read inline text through a saved CS return address.
+
+`tests/compact.py` checks both CMD group descriptors, the actual file
+length, data offsets, the base page and execution under emu2. Its large
+fixture reads a high data label from a 71,056-byte combined image.

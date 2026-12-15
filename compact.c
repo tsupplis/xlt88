@@ -54,6 +54,16 @@ compact_fits(const source_program_t *source, const symbol_table_t *symbols,
 		}
 		if (event->kind == output_data_bytes || event->kind == output_data_words ||
 		    event->kind == output_reserve_bytes) {
+			if (data && !event->source_line) {
+				statement_t literal = {0};
+				const char *text = event->operands[0].text;
+				if (!text || strlen(text) >= sizeof(literal.first)) goto failure;
+				strcpy(literal.first, text);
+				strcpy(literal.opcode, event->kind == output_data_bytes ? "db" :
+				    event->kind == output_data_words ? "dw" : "ds");
+				size = source_size(&literal, &placed, pc);
+				goto check_size;
+			}
 			/* CALL/POP adapters with writable inline bytes need CS=DS. */
 			if (!record || !storage(record->statement.opcode)) {
 				if (record) source_report(diagnostics, record,
@@ -62,12 +72,22 @@ compact_fits(const source_program_t *source, const symbol_table_t *symbols,
 				goto failure;
 			}
 		}
-		if (event->kind == output_alignment) size = (-pc) & (event->operands[0].value - 1);
+		if (event->kind == output_origin) {
+			size = event->operands[0].value - pc;
+			if (!data || size < 0) {
+				source_report(diagnostics, record, "compact ORG overlaps placed data");
+				goto failure;
+			}
+		} else if (event->kind == output_alignment) size = (-pc) & (event->operands[0].value - 1);
 		else if (event->kind == output_reserve_bytes)
 			size = source_size(&record->statement, &placed, data ? pc : -1);
 		else size = target_byte_bound(event);
-		/* The ASM86 emitter adds one initialized byte after the data. */
-		if (size < 0 || size > limit - data - pc) {
+		/* GENCMD needs a final initialized byte for DSEG and for any
+		 * trailing CSEG reservation. Leave space at those boundaries. */
+check_size:
+		;
+		int anchor = data || event->kind == output_reserve_bytes || event->kind == output_alignment;
+		if (size < 0 || size > limit - anchor - pc) {
 			char problem[160];
 			snprintf(problem, sizeof(problem), "compact %s segment size is unknown or exceeds the %ld-byte CMD limit",
 			    data ? "data" : "code", limit);
@@ -96,12 +116,27 @@ classify(const source_program_t *source, size_t count, unsigned char *sections)
 		const char *op = record->statement.opcode;
 		if (record->section) next = record->section;
 		else if (!strcmp(op, "equ")) continue;
-		else if (*op && strcmp(op, "align")) next = storage(op) ? section_data : section_code;
+		else if (*op && strcmp(op, "align") && strcmp(op, "org"))
+			next = storage(op) ? section_data : section_code;
 		sections[i] = next;
 	}
 	for (size_t i = 0; i < count; ++i) {
 		if (!sections[i]) sections[i] = current;
 		else current = sections[i];
+	}
+	/* A MAC label on a conditional directive may become an EQU $ at
+	 * the boundary between data and the next instruction. */
+	for (size_t i = 0; i < count; ++i) {
+		const statement_t *s = &source->records[i].statement;
+		long target = source->bindings[i].target;
+		if (!flow_transfer(s) || target < 0 || (size_t)target >= count) continue;
+		for (size_t j = target; j-- > 0;) {
+			const statement_t *prior = &source->records[j].statement;
+			if (!*prior->opcode) continue;
+			if (strcmp(prior->opcode, "equ")) break;
+			if (!source->records[j].section && symbol_equal(prior->label, s->first))
+				sections[j] = section_code;
+		}
 	}
 }
 
@@ -151,7 +186,7 @@ code_word(const source_program_t *source, const symbol_table_t *symbols,
 			word = offset == last ? word->right : word->left;
 			last -= 2;
 		}
-		int code = relocation_type(source, sections, word, j, 0) == section_code;
+		int code = relocation_type(source, sections, word, j, 1, 0) == section_code;
 		expr_destroy(tree);
 		return code;
 	}
@@ -179,11 +214,11 @@ check_operand(const source_program_t *source, const symbol_table_t *symbols,
 	    strcmp(op, "sui") && strcmp(op, "sbi") && strcmp(op, "ani") &&
 	    strcmp(op, "xri") && strcmp(op, "ori") && strcmp(op, "cpi") &&
 	    strcmp(op, "in") && strcmp(op, "out") && strcmp(op, "rst")) return NULL;
-	if (!strcmp(op, "equ")) type = relocation_symbol(source, sections, s->label, 0);
+	if (!strcmp(op, "equ")) type = relocation_symbol(source, sections, s->label, 1, 0);
 	else {
 		const char *error;
 		expr_t *tree = expr_parse(text, NULL, NULL, word || !strcmp(op, "db"), &error);
-		type = relocation_type(source, sections, tree, i, 0);
+		type = relocation_type(source, sections, tree, i, 1, 0);
 		expr_destroy(tree);
 	}
 	if (type < 0) return "compact layout: unresolved or incompatible segment expression";
@@ -218,8 +253,14 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 	while (count < source->count && strcmp(source->records[count].statement.opcode, "end")) ++count;
 	unsigned char *sections = calloc(source->count ? source->count : 1, 1);
 	plan->order = malloc((count ? count : 1) * sizeof(*plan->order));
-	if (!sections || !plan->order) goto failure;
+	plan->sites = calloc(source->count ? source->count : 1, sizeof(*plan->sites));
+	if (!sections || !plan->order || !plan->sites) goto failure;
 	classify(source, count, sections);
+	if (!compact_transfers(source, symbols, sections, plan->sites, diagnostics)) {
+		free(sections);
+		regions_destroy(plan);
+		return 0;
+	}
 	for (i = 0; i < count; ++i) {
 		const statement_t *s = &source->records[i].statement;
 		const char *op = s->opcode;
@@ -229,22 +270,27 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 		}
 		if (!strcmp(op, "org")) {
 			long address;
-			problem = "compact layout supports only the initial ORG 100h";
-			if (origin || started || *s->label || *s->second ||
-			    !symbols_eval(symbols, s->first, symbols->addresses[i], &address) ||
-			    address != 0x100) goto failure;
-			origin = 1;
+			problem = "compact ORG requires initial 100h or a forward data origin";
+			if (*s->label || *s->second ||
+			    !symbols_eval(symbols, s->first, symbols->addresses[i], &address)) goto failure;
+			if (!started) {
+				if (origin || address != 0x100) goto failure;
+				origin = 1;
+				sections[i] = section_auto;
+			} else if (section != section_data || falls || address < 0x100 ||
+			    address > 65535 || address < symbols->addresses[i]) goto failure;
 			continue;
 		}
 		if (!*op) continue;
 		problem = check_operand(source, symbols, sections, i);
 		if (problem) goto failure;
 		if (!strcmp(op, "equ")) continue;
-		if (!strcmp(op, "pchl") || !strcmp(op, "xthl")) {
-			problem = "compact layout: PCHL or XTHL requires pointer and return-address review";
+		if (!strcmp(op, "pchl")) {
+			problem = "compact layout: PCHL requires a proven code pointer";
 			goto failure;
 		}
 		if (storage(op)) {
+			if (plan->sites[i].message) falls = 0;
 			if (falls) {
 				problem = "compact layout: fall-through into data or inline arguments requires a port";
 				goto failure;
@@ -269,7 +315,7 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 	 * locations intact. The original ORG describes the input only. */
 	for (int section = section_code; section <= section_data; ++section) {
 		for (i = 0; i < count; ++i) {
-			if (sections[i] != section || !strcmp(source->records[i].statement.opcode, "org")) continue;
+			if (sections[i] != section) continue;
 			plan->order[plan->count++] = i;
 		}
 		if (section == section_code) plan->code_count = plan->count;

@@ -101,7 +101,7 @@ def runner(work, target):
             result = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
         assert result.returncode in codes, (args, result.stdout, result.stderr)
         return result.stdout
-    def build(name, text, flavor, dialect="asm80", patch=None, com_map=None, sequential=False):
+    def build(name, text, flavor, dialect="asm80", patch=None, com_map=None, sequential=False, compact=False):
         # Never let a failed tool leave a previous executable looking successful.
         for extension in ('.obj','.exe','.com','.cmd','.h86'):
             (work/(name+extension)).unlink(missing_ok=True)
@@ -111,6 +111,8 @@ def runner(work, target):
         options = ['--com-map='+str(com_map)] if com_map is not None else []
         if sequential:
             options.append('--dos-sequential')
+        if compact:
+            options.append('--model=compact')
         command([str(exe),'--dialect='+dialect,'--target='+target,'--emit='+flavor,*options,str(source),name+suffix])
         # Explicit test-only target ports stay separate from source translation.
         if patch is not None:
@@ -124,7 +126,14 @@ def runner(work, target):
             log = command([assembler,name])
             # Ignored syntax is still a regression, even if the wrapper accepts it.
             assert b'ERROR NO:' not in log and b'NUMBER OF ERRORS:   0' in log, log
-            command([gencmd,name,'8080'])
+            if compact:
+                command([gencmd,name])
+                image = (work/(name+'.cmd')).read_bytes()
+                assert image[0:19:9] == bytes([1, 2, 0])
+                sizes = [16*int.from_bytes(image[i:i+2], 'little') for i in (1, 10)]
+                assert sizes[0] and sizes[1] > 256 and len(image) >= 128 + sum(sizes)
+            else:
+                command([gencmd,name,'8080'])
             if target == 'msdos':
                 # Combined CMD: one code group, 128-byte header, 100h prefix.
                 image = (work/(name+'.cmd')).read_bytes()

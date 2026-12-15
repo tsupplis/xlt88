@@ -65,11 +65,12 @@ with tempfile.TemporaryDirectory() as directory:
         print('DISK7 reference', case, 'repeatable', flush=True)
     env['EMU2_DEFAULT_DRIVE'] = 'C:'
     fresh, same = fresh_compare(work, source, 'mac', 'disk', report)
+    build('dsplit', source.read_bytes(), 'asm86', dialect='mac', compact=True)
     env['EMU2_DEFAULT_DRIVE'] = 'A:'
     for case, keys, token in cases:
-        for name in (fresh, same):
+        for name in (fresh, same, 'dsplit'):
             assert execute(name, '*.dat', input=keys, console=True) == baseline[case], (name, case)
-    for name in ('diskref', fresh, same):
+    for name in ('diskref', fresh, same, 'dsplit'):
         for path in destination.iterdir():
             path.unlink()
         output = execute(name, 'alpha.dat', input=b'CB:\nX', timeout=15)
@@ -78,6 +79,7 @@ with tempfile.TemporaryDirectory() as directory:
             copy_reference = output, snapshot
         else:
             assert (output, snapshot) == copy_reference, name
+    print('DISK7 compact 4/4 transcripts and cross-drive copy passed', flush=True)
     report += ['Ported XLT86 and unpatched identical-input xlt88 match four reference transcripts and cross-drive copy.', '']
     report += ['', f'Reference loaded span: {reference_span} bytes (includes data/padding).', '',
                '## Unpatched translation', '',

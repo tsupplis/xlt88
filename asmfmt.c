@@ -11,7 +11,7 @@ typedef struct asm_name {
 } asm_name_t;
 typedef struct asm_context {
 	FILE *out;
-	int masm, relocatable, compact;
+	int masm, relocatable, compact, reserved_tail;
 	int memory_byte;
 	asm_name_t *names;
 	size_t count;
@@ -130,7 +130,10 @@ write_operand(asm_context_t *ctx, const operand_t *item)
 			fputs(item->text, out); fputc(']', out);
 		}
 		break;
-	case operand_internal_label: break;
+	case operand_internal_label:
+		fputs("offset ", out);
+		internal_label(out, item->text, item->value);
+		break;
 	}
 }
 
@@ -185,10 +188,13 @@ write_asm86(void *context, const output_t *event)
 		if (ctx->relocatable) fputs("x_entry:\n", out);
 		break;
 	case output_data_segment:
+		/* Explicit CSEG can end with RB. GENCMD otherwise drops the gap. */
+		if (ctx->reserved_tail) fputs("\tdb 0\n", out);
 		fputs("\tdseg\n\torg 100h\n", out);
 		break;
 	case output_instruction: {
 		unsigned long memory = ctx->memory;
+		ctx->reserved_tail = 0;
 		for (i = 0; i < 2; ++i) {
 			const operand_t *op = &event->operands[i];
 			if ((op->kind == operand_memory || op->kind == operand_byte_memory) && op->expression)
@@ -224,6 +230,7 @@ write_asm86(void *context, const output_t *event)
 		break;
 	}
 	case output_data_bytes: case output_data_words: case output_reserve_bytes:
+		ctx->reserved_tail = event->kind == output_reserve_bytes;
 		if (ctx->masm && event->kind == output_reserve_bytes) {
 			fputs("\tif ", out); write_expr(ctx, first->expression); fputc('\n', out);
 		}
@@ -250,6 +257,7 @@ write_asm86(void *context, const output_t *event)
 		break;
 	}
 	case output_alignment:
+		ctx->reserved_tail = 1;
 		if (event->operands[1].value && !ctx->masm) {
 			/* ASM86 and RASM-86 reserve zero bytes with RB and lack DUP.
 			 * Round up one bit at a time using the current offset. */

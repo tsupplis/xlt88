@@ -244,12 +244,22 @@ stack_segment(const emitter_t *out)
 	emit(out, output_line_end, NULL, no_operand, no_operand);
 }
 
+static int
+split_service(const emitter_t *out, long function, unsigned long site, int data)
+{
+	if (function != 13) return 0;
+	if (data) reset_storage(out, site);
+	else reset_compact(out, reset_call, site);
+	return 1;
+}
+
 const backend_t cpm86_backend = {
 	.name = "cpm86",
 	.memory_limit = 6,
 	/* GENCMD 1.1N can truncate a group near its workspace limit while
 	 * reporting success. Use the last full paragraph verified in both groups. */
 	.compact_limit = 63056,
+	.split_service = split_service,
 	.bdos = bdos,
 	.exit_program = exit_program,
 	.stack_segment = stack_segment,
