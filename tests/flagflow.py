@@ -148,6 +148,25 @@ observe: push psw
  ani 15
  cpi 15
  jnz failed
+ mvi a,10h
+ call balanced
+ jz failed
+ cpi 15
+ jnz failed
+ mvi b,3
+ call countdown
+ jnz failed
+ mvi a,10h
+ call indirect
+ cpi 15
+ jnz failed
+ mvi a,10h
+ call dispatch
+ push psw
+ pop b
+ mov a,c
+ cpi 6
+ jnz failed
  lxi d,good
  mvi c,9
  call 5
@@ -168,6 +187,19 @@ outer: mvi a,10h
 inner: sui 1
  rnz
  ret
+balanced: push b
+ sui 1
+ pop d
+ ret
+countdown: dcr b
+ jnz countdown
+ ret
+dispatch: lhld vector
+ push h
+ ret
+indirect: sui 1
+ ret
+vector: dw indirect
 good: db 'FLAGS OK$'
 bad: db 'FLAGS FAILED$'
  end
@@ -186,7 +218,8 @@ with tempfile.TemporaryDirectory() as directory:
  cpi 15
  jnz failed
  jmp 0
-failed: jmp 0
+failed: xra a
+ jmp 0
 first: nop
 second: sui 1
  rnz
@@ -198,6 +231,7 @@ second: sui 1
         return (work/'shared.asm').read_text().lower().split('$second:')[1].count('xor ah, 10h')
 
     assert repairs(shared) == 0
+    assert repairs(shared.replace('failed: xra a', 'failed: nop')) == 1
     assert repairs(shared.replace('first: nop', 'first: jmp second')) == 0
     assert repairs(shared.replace('call first', 'cz first')) == 0
     assert repairs(shared.replace('jz failed', 'push psw')) == 1
@@ -205,8 +239,47 @@ second: sui 1
     assert repairs(shared.replace('first: nop', 'first: xthl')) == 1
     assert repairs(shared.replace('first: nop', 'first: mov m,a')) == 1
     assert repairs(shared.replace('first: nop', 'first: push b')) == 1
+    def stacked(body):
+        return repairs(shared.replace('second: sui 1', 'second: ' + body))
+
+    assert stacked('push b\n sui 1\n pop b') == 0
+    assert stacked('push h\n push b\n sui 1\n pop d\n pop h') == 0
+    assert stacked('push b\n ' * 32 + 'sui 1' + '\n pop b' * 32) == 0
+    assert stacked('push b\n ' * 33 + 'sui 1' + '\n pop b' * 33) == 1
+    assert stacked('push b\n sui 1\n rz\n pop b') == 1
+    assert stacked('push b\n jz skip\n pop b\nskip: sui 1') == 1
+    assert stacked('pop b\n push b\n sui 1') == 1
+    assert stacked('push b\n sta 1234h\n sui 1\n pop b') == 1
+    assert stacked('sui 1\n push psw\n pop b') == 1
+    loop = shared.replace('second: sui 1', 'second: dcr b\n jnz second')
+    assert repairs(loop) == 0
+    assert repairs(loop.replace('jz failed', 'push psw')) == 1
+    assert repairs(loop.replace(' end', 'vector: dw second\n end')) == 1
+    tail = loop.replace('jnz second', 'jnz again').replace(' end', 'again: jmp second\n end')
+    assert repairs(tail) == 0
+    assert repairs(tail.replace(' end', 'vector: dw again\n end')) == 1
+    assert repairs(shared.replace(' end', 'other: ret\nvector: dw other\n end')) == 0
+    assert repairs(shared.replace(' end', 'other: jmp second\nvector: dw other\n end')) == 1
+    assert repairs(shared.replace(' end', 'other: ret\nvector: dw other+1\n end')) == 1
+    assert repairs(shared.replace(' end', 'other equ $ and 65535\n ret\n end')) == 0
+    assert repairs(shared.replace('first: nop', 'other equ $\nfirst: nop')) == 1
+    assert repairs(shared.replace(' end', 'other equ $\n ret\n dw other+1\n end')) == 1
+    span = 'chars: db 1,2\nlimit: ds 0\n mvi b,limit-chars\n ret\n end'
+    assert repairs(shared.replace(' end', span)) == 0
+    assert repairs(shared.replace(' end', span.replace('db 1,2', 'nop'))) == 1
     assert repairs(shared.replace(' end', 'vector: dw first\n end')) == 1
+    assert repairs(shared.replace(' end', 'vector equ second+1\n end')) == 1
+    assert repairs(shared.replace('first: nop', 'first: lxi h,second')) == 1
+    assert repairs(shared.replace('first: nop', 'first: call first')) == 1
     assert repairs(shared.replace(' end', 'other: pchl\n end')) == 1
+    assert repairs(''' org 100h
+second: sui 1
+ ret
+other: call second
+ xra a
+ jmp 0
+ end
+''') == 1
     build('dead', ''' org 100h
  push psw
  jnz skip

@@ -114,6 +114,11 @@ wp_guard_done:
 '''
     marker = label('exit') + ':'
     assert text.count(marker) == 1
+    # The exit guard also lies between RENAME and its short back edge.
+    # Expand it just like the directory guard's branch above.
+    branch = '\tjz ' + label('nextpos')
+    assert text.count(branch) == 1
+    text = text.replace(branch, '\tjnz wp_rename_next\n\tjmp ' + label('nextpos') + '\nwp_rename_next:')
     return text.replace(marker, marker + check)
 
 

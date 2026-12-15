@@ -102,7 +102,7 @@ def port_xlt(text, program):
     return text
 
 
-def listing_size(path, code_bytes=None):
+def listing_size(path, code_bytes=None, instructions=None):
     """Count object bytes, not source lines; retain data continuations.
 
     Reserve counts use listing address deltas. They include trailing BSS,
@@ -143,6 +143,8 @@ def listing_size(path, code_bytes=None):
             if category == 'code':
                 # ASM86 may print LABEL:MOV without intervening whitespace.
                 mnemonic = re.sub(r'^\S+:\s*', '', source).split()[0].upper()
+                if instructions is not None:
+                    instructions.append((int(address[1], 16), mnemonic, bytes.fromhex(obj[1])))
                 ops[mnemonic] += 1
                 if code_bytes is not None:
                     code_bytes[mnemonic] += len(obj[1])//2
@@ -164,6 +166,96 @@ def listing_size(path, code_bytes=None):
     counts['gap'] = last-0x100-initialized-loaded_reserve
     assert counts['gap'] >= 0, (path, counts)
     return counts, ops
+
+
+def instruction_audit(work, name, instructions, total):
+    """Partition actual CMD bytes, keeping memory and register MOVs distinct."""
+    image = (work/(name+'.cmd')).read_bytes()[128:]
+    sizes = Counter()
+    for pc, op, code in instructions:
+        assert image[pc:pc+len(code)] == code, (name, pc, code)
+        if op == 'MOV':
+            prefix = code[0] in (0x26, 0x2e, 0x36, 0x3e)
+            body = code[int(prefix):]
+            if prefix:
+                sizes['MOV segment prefixes'] += 1
+            if 0xb0 <= body[0] <= 0xbf:
+                group = 'MOV immediate to register'
+            elif 0xa0 <= body[0] <= 0xa3 or body[1] & 0xc7 == 6:
+                group = 'MOV direct memory'
+            elif body[1] < 0xc0:
+                group = 'MOV indirect memory'
+            else:
+                group = 'MOV between registers'
+            sizes[group] += len(body)
+            continue
+        if op.startswith('J') or op == 'CALL':
+            # Relative branches use the first byte after the instruction.
+            if code[0] != 0xff:
+                target = pc + len(code) + int.from_bytes(code[1:], 'little', signed=True)
+                assert 0x100 <= target < len(image), (name, pc, target)
+            group = op if op in ('CALL', 'JMP', 'JMPS') else 'Conditional branches'
+        elif op in ('PUSH', 'POP') and code[0] in (6, 7):
+            group = 'ES saves and restores'
+        elif op in ('PUSH', 'POP', 'PUSHF', 'POPF'):
+            group = 'Other stack operations'
+        elif op in ('LAHF', 'SAHF'):
+            group = 'Flag image'
+        elif code == b'\x80\xf4\x10':
+            group = 'Auxiliary carry inversion (XOR AH,16)'
+        else:
+            group = op
+        sizes[group] += len(code)
+    assert sum(sizes.values()) == total
+    return sizes
+
+
+def wash_returns(work, report):
+    """Run the three affected WASH bodies in their actual assembled form."""
+    for name, prefix in [('fresh', ''), ('same', 's')]:
+        listing = (work/(name+'.lst')).read_text().splitlines()
+        image = (work/(name+'.cmd')).read_bytes()[128:]
+
+        def address(label):
+            start = next(i for i, line in enumerate(listing)
+                         if line[23:].strip().lower() == prefix+label+':')
+            return next(int(m[1], 16) for line in listing[start+1:]
+                        if (m := re.match(r'^ ([0-9A-F]{4}) [0-9A-F]+ ', line)))
+
+        # These routines have only local relative jumps and no absolute
+        # references. Copy each complete body without rewriting instructions.
+        lines = ['bits 16', 'cpu 8086', 'org 100h', 'jmp start']
+        for label, end in [('sdehl', 'movbyt'), ('upcase', 'chklegl'), ('chklegl', 'cmpstr')]:
+            code = image[address(label):address(end)]
+            assert code and code[-1] == 0xc3, (name, label)
+            lines.append(label+': db '+','.join(map(str, code)))
+        lines += ['start:']
+        words = (0, 1, 0xff, 0x100, 0x7fff, 0x8000, 0xffff)
+        for a in words:
+            for b in words:
+                lines += [f'mov bx,{a}', f'mov dx,{b}', 'call sdehl',
+                          f'cmp bx,{(a-b)&65535}', 'jne fail', f'cmp dx,{b}', 'jne fail']
+        lines += ['mov bx,table', 'mov cx,256', 'again: mov al,[bx]', 'call upcase',
+                  'sbb ah,ah', 'cmp ax,[bx+1]', 'jne fail', 'mov dx,bx', 'call chklegl',
+                  'sbb ah,ah', 'cmp al,[bx]', 'jne fail', 'cmp ah,[bx+3]', 'jne fail',
+                  'dec dx', 'cmp dx,bx', 'jne fail', 'add bx,4', 'loop again',
+                  'mov dx,good', 'jmp print', 'fail: mov dx,bad',
+                  'print: mov ah,9', 'int 21h', 'int 20h',
+                  "good: db 'OK$'", "bad: db 'FAIL$'", 'table:']
+        for byte in range(256):
+            low = byte & 127
+            upper = low if low < 96 else low & 95
+            invalid = byte < 32 or byte >= 95 or 58 <= byte <= 62
+            lines.append(f'db {byte},{upper},{255 if low < 96 else 0},{255 if invalid else 0}')
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory)
+            command, _, execute = runner(probe, 'msdos')
+            (probe/'returns.asm').write_text('\n'.join(lines))
+            command([os.environ.get('NASM', 'nasm'), '-f', 'bin', 'returns.asm', '-o', 'returns.com'])
+            result = execute('returns', timeout=5).strip()
+            assert result == b'OK', (name, result)
+    report += ['Both WASH binaries passed 49 SDEHL word pairs, 256 UPCASE inputs and '
+               '256 CHKLEGL inputs using the original machine instructions.', '']
 
 
 def stack_probes(work, program, report):
@@ -287,10 +379,12 @@ def fresh_compare(work, source, dialect, program, report, native_port=None):
         rows.insert(0, ('raw XLT86', 'common'))
     report += ['| Build | Instruction bytes | Initialized data | Reserved bytes | ORG gaps | Load span |',
                '| --- | ---: | ---: | ---: | ---: | ---: |']
-    stats, byte_stats = {}, {}
+    stats, byte_stats, audit = {}, {}, {}
     for label, name in rows:
         byte_stats[name] = Counter()
-        count, ops = listing_size(work/(name+'.lst'), byte_stats[name])
+        instructions = []
+        count, ops = listing_size(work/(name+'.lst'), byte_stats[name], instructions)
+        audit[name] = instruction_audit(work, name, instructions, count['code'])
         assert sum(byte_stats[name].values()) == count['code']
         span = cmd_span(work/(name+'.cmd'))
         report.append(f'| {label} | {count["code"]} | {count["data"]} | {count["reserve"]} | {count["gap"]} | {span} |')
@@ -316,6 +410,15 @@ def fresh_compare(work, source, dialect, program, report, native_port=None):
         report.append(f'| {label} | {a} | {b} | {b-a:+d} |')
         remaining -= selected
     report += ['', 'Families include OS adapter instructions; raw xlt88 precedes any explicit ES port.', '']
+    report += ['| CMD instruction bytes by operation | XLT86 | xlt88 | Difference |',
+               '| --- | ---: | ---: | ---: |']
+    for group in sorted(set(audit['fresh']) | set(audit['same'])):
+        a, b = audit['fresh'][group], audit['same'][group]
+        report.append(f'| {group} | {a} | {b} | {b-a:+d} |')
+    report += ['', 'Every listed instruction was checked against its loaded CMD bytes. '
+               'Equal byte totals do not establish equal effects.', '']
     if program in ('wash', 'disk'):
         stack_probes(work, program, report)
+    if program == 'wash':
+        wash_returns(work, report)
     return 'fresh', 'sameport' if native_port is not None else 'same'

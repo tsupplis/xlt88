@@ -7,9 +7,9 @@ listings, cross-checked against H86. This is not exhaustive equivalence proof.
 
 | Program | XLT86 instruction bytes | xlt88 | Difference |
 | --- | ---: | ---: | ---: |
-| VTL-2 | 1626 | 1731 | +105 |
-| WASH15, XLT86 explicit port | 1672 | 1945 | +273 |
-| DISK7, XLT86 explicit port | 3440 | 3941 | +501 |
+| VTL-2 | 1626 | 1737 | +111 |
+| WASH15, XLT86 explicit port | 1672 | 1846 | +174 |
+| DISK7, XLT86 explicit port | 3440 | 3860 | +420 |
 
 Raw XLT86 DISK7 is 3429 bytes. The xlt88 measurement includes the five
 automatic ES prefixes. Reference inputs remain unchanged. The reports
@@ -17,15 +17,28 @@ include instruction-family byte accounting, not just mnemonic counts.
 
 ## Controlled before and after measurements
 
-Both xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.
+All xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.
 Columns show instruction bytes after each pass. The mixed-service change
 does not affect these three shared-body dispatchers.
 
-| Program | Starting build | Register and PSW changes | Nested calls | Short branches | Saved | Loaded span before → after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| VTL-2 | 1743 | 1734 | 1734 | 1731 | 12 | 1936 → 1936 |
-| WASH15 | 1951 | 1951 | 1951 | 1945 | 6 | 3888 → 3888 |
-| DISK7 | 3956 | 3950 | 3950 | 3941 | 15 | 5456 → 5440 |
+| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Total saved | Loaded span before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 6 | 1936 → 1936 |
+| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 105 | 3888 → 3792 |
+| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 96 | 5456 → 5360 |
+
+With AF initially set, PCE preserved it after native OR and XOR while
+emu2 cleared it. The 8080 model requires AC clear. Where AC is live,
+ORA A becomes CMP AL,0 and XRA A becomes SUB AL,AL at the same size.
+Other operands need a two-byte CMP AL,0 after the operation. Three such
+sites in VTL, one in WASH and two in DISK add 6, 2 and 4 bytes respectively.
+Only DISK crosses a paragraph boundary, increasing its load span by 16 bytes.
+
+The inline data pass removed 13 conditional jump expansions and shortened two
+unconditional jumps in WASH. DISK7 removed 22 expansions and shortened four
+unconditional jumps. Only fixed DB items and scalar DW items qualify. The
+test-only WASH allocation guard lengthens a back edge beyond rel8 range,
+so that fixture expands the branch after inserting its extra code.
 
 The previous DISK7 table included five ES prefixes but omitted the 19 extra
 bytes for guarded service 2/5 dispatch. Listing comparison with the earlier
@@ -39,32 +52,51 @@ target/emitter combinations, out-of-range forms and cascaded shortening.
 
 ## VTL-2: classification
 
-The 28 auxiliary-carry inversions follow these source control-flow paths:
+The audit follows each of the 28 auxiliary-carry inversions until the first
+flag read, overwrite, return or unresolved call on each path. A site with
+several outcomes is counted once, giving PSW saves priority over BDOS and
+BDOS priority over returns.
 
 | First observation or analysis boundary | Sites | Classification |
 | --- | ---: | --- |
-| Reachable PUSH PSW (some paths also return) | 11 | Flag value is materialized; retain pending proof that saved bits are unobserved |
-| Return only | 14 | Conservative; caller-sensitive proof required before removal |
-| Unresolved BDOS call (possibly also a return) | 3 | Conservative; needs a service contract |
+| Reachable PUSH PSW (some paths also return) | 12 | The saved flag byte may be read |
+| Return only | 13 | Caller and return-address constraints are listed below |
+| Unresolved BDOS call (possibly also a return) | 3 | A service contract is needed |
 
-Examples of PSW paths: evil, eval3, var1, inln2/inln6, mult2/div3 and scrnlf.
-Return boundaries include cphd, cpbd, hsubb, tstn and scrcpy. A return is not
-proof that auxiliary carry is used. Conversely, matching a console transcript
-is not proof that it is dead. Unknown calls are not silently treated as kills.
+In particular, strng can return immediately at RZ or enter outch, which
+saves PSW. The previous 11/14/3 split undercounted PSW paths. Normalized
+ASM80 lines 274, 508, 560, 577, 622, 722, 831, 838, 861, 863, 915 and 1020
+can reach PUSH PSW. Lines 711, 1001 and 1054 reach BDOS. The remaining
+13 sites retain their corrections for the following reasons.
+
+| Normalized lines | Routine | Where the proof stops |
+| --- | --- | --- |
+| 158, 162 | cphd | lxhn falls through here. Its caller at 115 can reach PUSH PSW in convp through exec and var2. |
+| 244, 253 | fnd2, nxtuu | find stores to number before both returns. Its callers test carry, but the saved return address is unproven. |
+| 314, 318 | cpbd | Both direct callers test Z. The additional fall-through from evil includes indirect stores. |
+| 491 | contC | The non-restart path stores to pushed before RET. |
+| 533 | term | The path to the addition return crosses getval and a store to evalptr. |
+| 553 | hsubb | The subtraction shares term's fall-through and conditional returns from the relational operators. |
+| 781, 784 | tstn | The callers at 794 and 809 can return flags again through cvbin. The cvtln entry includes inln. |
+| 1059 | scrini | The return follows a BDOS call and possible stores to scriptflg and skipok. |
+| 1084 | scrcpy | STAX D writes through a pointer and two more stores precede RET. |
+
+These are conservative reasons for retention. They do not prove that
+every caller observes auxiliary carry.
 
 The complete net instruction-byte difference can be accounted for as follows:
 
 | Instruction family | xlt88 minus XLT86 bytes |
 | --- | ---: |
 | LAHF/SAHF | +32 |
-| XOR (28 auxiliary-carry inversions) | +84 |
-| AND/OR | +26 |
+| XOR (including 28 auxiliary-carry inversions) | +80 |
+| AND/OR | +4 |
 | PUSH/POP | +16 |
 | XCHG | -2 |
 | ADD/SHL | +4 |
 | MOV | -52 |
-| Other, net | -3 |
-| Total | +105 |
+| Other, net | +29 |
+| Total | +111 |
 
 These are families, not independent semantic causes. For example, AND's
 8080 auxiliary-carry handling contributes to several rows. ASM86 inserts 68
@@ -88,7 +120,7 @@ one additional byte in VTL's nxtuu path; WASH and DISK are unchanged.
 
 | Pattern | WASH15 | DISK7 | Interpretation |
 | --- | ---: | ---: | --- |
-| Auxiliary-carry inversions | 25 | 56 | Same conservative flag strategy as VTL; not all proved necessary |
+| Auxiliary-carry inversions | 14 | 53 | Same conservative flag strategy as VTL |
 | Static PUSH ES sites | 28 | 38 | Native-call preservation, including adapter/dispatch code |
 | Reset block instruction bytes | 61 | 61 | XLT86 uses MOV CL,13; INT 224 (4 bytes); xlt88 additionally selects drive, scans and restores DMA |
 | Reset data/reserved bytes added | 15/149 | 15/149 | OS semantics, not instruction optimizer overhead |
@@ -122,9 +154,9 @@ SS initially different from DS and with IF initially clear and set. All
 
 | Program and site | Ported XLT86 | xlt88 |
 | --- | --- | --- |
-| WASH startup | SS = DS, SP = 0E2Eh, IF set | SS = DS, SP = 0FE3h, IF clear |
-| DISK startup | SS = DS, SP = 1400h, IF set | SS = DS, SP = 1699h, IF preserved |
-| DISK reset | SS unchanged, SP = 1400h, IF preserved | SS = DS, SP = 1699h, IF preserved |
+| WASH startup | SS = DS, SP = 0E2Eh, IF set | SS = DS, SP = 0F80h, IF clear |
+| DISK startup | SS = DS, SP = 1400h, IF set | SS = DS, SP = 1648h, IF preserved |
+| DISK reset | SS unchanged, SP = 1400h, IF preserved | SS = DS, SP = 1648h, IF preserved |
 
 SP addresses follow each build's layout. The WASH port inserts STI after
 the source DI. The DISK port adds CLI/STI at startup and assumes SS remains
@@ -205,27 +237,58 @@ observations are specific to fresh translations and the tested inputs.
 
 ## Caller-aware flag analysis
 
-Following only named calls would be unsound: cpbd has two explicit callers
-that use Z, but also receives fall-through from the preceding expression
-routine. Likewise cphd is entered through lxhn. tstn can return flags through
-cvtln/cvbin's conditional returns. PSW saves may transport flag bits on the
-stack rather than inspect them immediately. None of these are special-case
-optimization permissions; no return-flag corrections were removed.
+The translator propagates each caller's live flags
+forward through the callee and unions requirements at shared returns. The
+backward liveness pass and the forward requirements converge together.
+Conditional returns preserve their tested flag and skipped path. Startup,
+layout barriers, uncertain stack changes and potential return-address
+stores retain all flags. Balanced PUSH and POP can cross a branch if every
+returning path agrees on stack depth. The analysis permits 32 saved words
+per frame and eight nested calls.
 
-A general extension needs control-flow entry/return ownership, including
-fall-through and tail transfers, plus conservative treatment of escaped code
-addresses and altered return stacks. flow.c now supplies the graph consumed
-by flag analysis: fall-through crosses labels, direct targets and call
-continuations are distinct, and conditional returns retain their skipped path.
-Indirect targets, ambiguous/data labels and return destinations stay unknown.
-The call-site analysis combines register and flag reads with the values
-passed through to that caller's continuation. It handles conditional calls,
-conditional returns and direct tail branches through up to eight nested calls.
-Recursion, explicit stack changes, memory writes and unresolved paths keep
-the conservative result. Shared callee code keeps its return obligations.
+WASH has seven calls to SDEHL, five to UPCASE and three to CHKLEGL. SDEHL
+returns no required flags. The union for each character routine is carry.
+Removing nine AC inversions and one constant AC repair saves 50 bytes. The
+three resulting routine bodies match XLT86 byte for byte. Extracted CMD code
+passed 49 subtraction pairs and all 256 byte inputs to each character routine
+in both builds.
 
-The regression includes a caller that discards flags and another that observes
-PSW through the same routine. A focused leaf case previously shrank from 40 to
-35 instruction bytes. The nested extension saves no additional application
-bytes in these three listings. General removal of corrections at shared
-returns still needs proof of all entries and return destinations.
+DISK7 has 19 DW command entries. Each exact destination keeps all flags
+even when it also has direct callers. XTHL remains a stack barrier.
+Unknown jumps or arithmetic on exposed code addresses disable the
+refinement. The loop analysis propagates caller requirements around back
+edges before deciding which flags can be omitted. WASH's CMPSTR caller
+needs carry, DISK7's GOTOCMP caller needs Z and SHIFTLP's caller replaces
+the flags. Removing two, two and one corrections respectively saves another
+10 WASH bytes and 15 DISK7 bytes. VTL's instruction count is unchanged.
+
+## Remaining byte differences
+
+The application reports check each instruction against CMD bytes and list
+every operation separately. The following groups account for the complete
+net difference. Each cell gives xlt88 bytes minus XLT86 bytes.
+
+| Group | VTL | WASH | DISK |
+| --- | ---: | ---: | ---: |
+| AC inversion XOR | +84 | +42 | +159 |
+| LAHF and SAHF | +32 | +8 | +68 |
+| ES saves and restores | +12 | +56 | +76 |
+| Remaining stack operations | +4 | +16 | +24 |
+| MOV including segment prefixes | -52 | +24 | +34 |
+| XCHG | -2 | -2 | -1 |
+| Conditional and unconditional jumps | -3 | +11 | +14 |
+| CALL and INT | 0 | +13 | +17 |
+| CLI and STI | 0 | -1 | -2 |
+| ADD, SHL, RCL and RCR | +4 | -9 | -3 |
+| CMP, AND and OR | +32 | +16 | +34 |
+| SUB | +4 | +6 | +10 |
+| XOR excluding AC inversions | -4 | -6 | -10 |
+| Total | +111 | +174 | +420 |
+
+The MOV difference in VTL consists of 16 extra register-copy bytes offset
+by 68 fewer segment prefixes. WASH has 20 extra immediate-load bytes,
+two extra register-copy bytes and two net memory-access bytes. DISK has
+30 extra immediate-load bytes, six extra register-copy bytes and two fewer
+prefixes. Adapter code contributes to several groups. DAD can omit the
+RCR/RCL carry transfer when only the new carry is live. Matching byte
+counts alone cannot establish equal side effects or justify deleting code.

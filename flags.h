@@ -21,8 +21,10 @@ int live_plan(const source_program_t *, unsigned short **);
 
 /* Return an owned array of live-after masks, indexed by original source
  * record. A clear bit proves that flag unobservable before replacement.
- * The source is borrowed and unchanged. Unknown edges and returns retain
- * all flags in shared bodies. Store-free direct calls with intact return
+ * The source is borrowed and unchanged. In a bound direct graph a return
+ * needs the union of all callers' flags. Indirect or exposed code entries,
+ * unknown stacks and unbound sources retain all return flags.
+ * Store-free direct calls with intact return
  * stacks use their own continuation through up to eight nested calls.
  * Recursion and unresolved paths retain the conservative plan.
  * On allocation failure, return zero and set output to NULL.

@@ -99,11 +99,11 @@ listings, cross-checked with initialized H86 byte totals; no timing claim is mad
 
 | Program | Fresh XLT86 instruction bytes | xlt88 instruction bytes | Runtime comparison / adjustments |
 | --- | ---: | ---: | --- |
-| VTL-2 | 1,626 | 1,731 | Console and script transcripts match; no reference port edits |
-| WASH15 | 1,672 | 1,945 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes; raw output has two assembly errors |
-| DISK7 | 3,440 | 3,941 | Browsing, free-space and copying match; XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
+| VTL-2 | 1,626 | 1,737 | Console and script transcripts match. No reference port edits |
+| WASH15 | 1,672 | 1,846 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes. Raw output has two assembly errors |
+| DISK7 | 3,440 | 3,860 | Browsing, free-space and copying match. XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
 
-VTL-2 has 129 versus 24 bytes of ORG padding: both loaded spans round to 1,936
+VTL-2 has 129 versus 18 bytes of ORG padding. Both loaded spans round to 1,936
 bytes despite the instruction difference. WASH15 and DISK7 each add 15 initialized
 and 149 reserved bytes in xlt88's BDOS reset adapter; this implements source OS
 behaviour and must not be counted as gratuitous optimizer overhead. Reports
@@ -124,9 +124,12 @@ classifies flag, register, OS-adapter and native-port differences in all three.
 Sharing equivalent guarded CP/M-86 service bodies saves 19 WASH bytes while
 retaining the original selector checks and native fallback.
 
-The latest pass saves 12 instruction bytes in VTL-2, 6 in WASH15 and 15
-in DISK7 on identical inputs. It tracks individual 8080 register bytes and
-flags, skips dead PSW restores, and rechecks branch distances after shortening.
+On identical inputs VTL-2 saves 6 instruction bytes, WASH15 saves 105 and
+DISK7 saves 96 against the starting build. These figures include the cost
+of clearing observable auxiliary carry after OR and XOR. The return analysis
+removes two auxiliary-carry corrections in WASH15 and three in DISK7.
+Exact DW vectors retain all flags at their destinations. Other routines
+can now use their callers' requirements through loops and balanced saves.
 VTL-2 now uses 48 LAHF and 48 SAHF instructions, compared with 32 of each in
 XLT86. Mixed BDOS dispatch chains save flags once across all selector tests.
 The [audit](compare.md) separates earlier adapter costs from these savings.
@@ -157,14 +160,17 @@ through `cpm_xlt86` (`XLT86` overrides the wrapper path).
 
 ## Tests and documentation
 
-`make test` runs regression; `make corpus` inventories examples; `make vtlbench`
-runs the VTL-2 comparison. Python 3 and the assembler/emulator tools above plus
-emu2 and bin2cmd must be on PATH. Overrides are in tests/toolrun.py.
-Normalized-source/VTL checks also use `cpm_asm80` (`ASM80` override);
-application comparisons require `cpm_xlt86` (`XLT86` override).
-Tests print results; a report-producing test accepts an optional output path,
-for example `python3 tests/vtlbench.py /tmp/vtlbench.md`. Normal tests do not
-recreate documentation. Keep repository Markdown within 800 lines total.
+`make` builds the translator from this directory with the system C toolchain.
+`make test` uses Python 3, emu2, bin2cmd and the assembler tools above on PATH.
+Normalized-source and application comparisons also call `cpm_asm80` and
+`cpm_xlt86`. See tests/toolrun.py for overrides. `make corpus` inventories
+examples. `make vtlbench` compares VTL-2. To save a report, run
+`python3 tests/vtlbench.py vtlbench.md`. Keep repository Markdown within 800 lines total.
+
+`python3 tests/cpufinal.py --pce --quick` checks 64 RLC cases on each build.
+Omit `--quick` for the CPU matrix. `XLT_CPU_EMU=pce-ibmpc make test` selects
+PCE for that test alone. PCE runs in 8088 mode with no BIOS or disk image.
+The [test fixture](tests/pce8088.asm) handles only console output and exit.
 
 [Status and evidence](status.md) · [Architecture](design.md) ·
 [Source dialects](inputs.md) · [Annotated COM](com.md) ·

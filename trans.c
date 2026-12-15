@@ -517,15 +517,33 @@ ana(translation_t *ctx)
 }
 
 static void
+emit_8080_logic(translation_t *ctx, const char *op, operand_t src)
+{
+	/* 8080 OR/XOR clear AC. Native OR/XOR leave AF undefined. Comparing
+	 * the result with zero supplies S/Z/P and clears AF and CF. For A
+	 * against itself, one CMP or SUB gives the entire result directly. */
+	if (!ctx->auxiliary_dead && src.kind == operand_register && !strcmp(src.text, "al")) {
+		if (!strcmp(op, "xor")) instruction(ctx->out, "sub", reg("al"), reg("al"));
+		else instruction(ctx->out, "cmp", reg("al"), value(operand_immediate, 0));
+		return;
+	}
+	instruction(ctx->out, op, reg("al"), src);
+	if (!ctx->auxiliary_dead) {
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "cmp", reg("al"), value(operand_immediate, 0));
+	}
+}
+
+static void
 xra(translation_t *ctx)
 {
-	instruction(ctx->out, "xor", reg("al"), read_operand(ctx, ctx->statement.first));
+	emit_8080_logic(ctx, "xor", read_operand(ctx, ctx->statement.first));
 }
 
 static void
 ora(translation_t *ctx)
 {
-	instruction(ctx->out, "or", reg("al"), read_operand(ctx, ctx->statement.first));
+	emit_8080_logic(ctx, "or", read_operand(ctx, ctx->statement.first));
 }
 
 static void
@@ -613,9 +631,40 @@ named_instruction(const source_program_t *source, const symbol_table_t *symbols,
 	return 0;
 }
 
-/* A value derived from a code address can create an entry that is absent
- * from the direct graph (for instance a DW vector or a synthetic return).
- * EQU definitions are scanned in their own right, including alias chains. */
+/* MAC also spells the current 16-bit address as $ AND 65535. */
+static int
+current_address(const expr_t *tree)
+{
+	return tree && (tree->kind == expr_location ||
+	    (tree->kind == expr_binary && tree->op == expr_and &&
+	    tree->left->kind == expr_location && tree->right->kind == expr_integer &&
+	    tree->right->integer == 65535));
+}
+
+/* A byte count ending at a zero-size data label can also name the first
+ * instruction after the data. Require a contiguous, known data interval. */
+static int
+data_count(const source_program_t *source, const symbol_table_t *symbols,
+    const expr_t *tree)
+{
+	if (tree->kind != expr_binary || tree->op != expr_minus ||
+	    tree->left->kind != expr_symbol || tree->right->kind != expr_symbol) return 0;
+	const symbol_t *end = symbol_find(symbols, tree->left->text);
+	const symbol_t *start = symbol_find(symbols, tree->right->text);
+	if (!start || !end || start->is_equ || end->is_equ || start->line >= end->line ||
+	    start->source_address < 0 || end->source_address <= start->source_address ||
+	    end->source_address - start->source_address > 255) return 0;
+	const statement_t *last = &source->records[end->line - 1].statement;
+	if (strcmp(last->opcode, "ds") || source_size(last, symbols, end->source_address)) return 0;
+	for (size_t j = start->line - 1; j < end->line - 1; ++j) {
+		const char *op = source->records[j].statement.opcode;
+		if (*op && strcmp(op, "db") && strcmp(op, "dw") && strcmp(op, "ds")) return 0;
+	}
+	return 1;
+}
+
+/* EQU definitions are scanned independently. Recheck location aliases
+ * when used as values so that alias arithmetic stays conservative. */
 static int
 code_value(const source_program_t *source, const symbol_table_t *symbols,
     const expr_t *tree, size_t index)
@@ -625,14 +674,16 @@ code_value(const source_program_t *source, const symbol_table_t *symbols,
 		return named_instruction(source, symbols, index);
 	if (tree->kind == expr_symbol) {
 		const symbol_t *symbol = symbol_find(symbols, tree->text);
-		return symbol && !symbol->is_equ && named_instruction(source, symbols, symbol->line - 1);
+		return symbol && (!symbol->is_equ || current_address(symbol->expression)) &&
+		    named_instruction(source, symbols, symbol->line - 1);
 	}
 	return code_value(source, symbols, tree->left, index) ||
 	    code_value(source, symbols, tree->right, index);
 }
 
 static int
-exposes_code(const source_program_t *source, const symbol_table_t *symbols, size_t i)
+exposes_code(const source_program_t *source, const symbol_table_t *symbols,
+    source_binding_t *bindings, size_t i)
 {
 	const statement_t *stmt = &source->records[i].statement;
 	const char *op = stmt->opcode, *error;
@@ -640,6 +691,18 @@ exposes_code(const source_program_t *source, const symbol_table_t *symbols, size
 	if (!*text || !strcmp(op, "mov") || !strcmp(op, "push") || !strcmp(op, "pop")) return 0;
 	expr_t *tree = expr_parse(text, NULL, NULL, !strcmp(op, "dw") || !strcmp(op, "db"), &error);
 	int exposed = !tree || code_value(source, symbols, tree, i);
+	if (exposed && tree) {
+		if (!strcmp(op, "dw") && tree->kind == expr_symbol) {
+			const symbol_t *target = symbol_find(symbols, tree->text);
+			bindings[target->line - 1].indirect_entry = 1;
+			exposed = 0;
+		}
+		else if (!strcmp(op, "equ") && current_address(tree)) {
+			bindings[i].indirect_entry = 1;
+			exposed = 0;
+		}
+		else if (!strcmp(op, "mvi") && data_count(source, symbols, tree)) exposed = 0;
+	}
 	expr_destroy(tree);
 	return exposed;
 }
@@ -1116,7 +1179,7 @@ cpe(translation_t *ctx)
 static void
 xri(translation_t *ctx)
 {
-	instruction(ctx->out, "xor", reg("al"), expr(ctx, ctx->statement.first));
+	emit_8080_logic(ctx, "xor", expr(ctx, ctx->statement.first));
 }
 
 static void
@@ -1146,7 +1209,7 @@ cp(translation_t *ctx)
 static void
 ori(translation_t *ctx)
 {
-	instruction(ctx->out, "or", reg("al"), expr(ctx, ctx->statement.first));
+	emit_8080_logic(ctx, "or", expr(ctx, ctx->statement.first));
 }
 
 static void
@@ -1432,9 +1495,13 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	for (i = 0; i < program->count; ++i) {
 		const statement_t *stmt = &program->records[i].statement;
 		bindings[i].address = bindings[i].target = -1;
-		if (flow_transfer(stmt)) bind_transfer(program, symbols, bindings, i);
+		if (flow_transfer(stmt)) {
+			bind_transfer(program, symbols, bindings, i);
+			bindings[i].opaque_entry = bindings[i].target < 0 &&
+			    bindings[i].address != 0 && bindings[i].address != 5;
+		}
 		else if (!strcmp(stmt->opcode, "align")) bind_code_alignment(program, symbols, bindings, i);
-		else bindings[i].code_value = exposes_code(program, symbols, i);
+		else bindings[i].opaque_entry = exposes_code(program, symbols, bindings, i);
 	}
 	view.bindings = bindings;
 	ctx->source = program = &view;

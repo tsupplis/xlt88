@@ -76,15 +76,30 @@ is proved. flags.c tracks A, B, C, D, E, H and L independently alongside
 the five flags. A missing live bit proves replacement before use on every
 successor. Direct calls require values read by the callee and those passed
 through to the continuation. Summaries compose through eight nested calls,
-conditional returns and direct tail branches. Recursion, possible writes to
-a saved return address, explicit stack changes and unresolved calls prevent
-this refinement. Shared bodies retain conservative return requirements.
+conditional returns and direct tail branches. Each suffix tracks the number
+of words needed above the saved return address, starting at zero at RET.
+Walking backwards, POP adds a word and PUSH consumes one. Joins must agree,
+calls must balance and each frame is limited to 32 words. PSW saves still
+read every flag. Recursion, possible writes to the return address, SP changes,
+XTHL and unresolved calls prevent this refinement.
+
+For bound programs a forward pass unions caller flag requirements through
+fall-through and tail branches. Back edges propagate actual requirements
+until stable before the next backward liveness pass. Startup, layout barriers,
+uncertain stack paths and exact scalar DW destinations retain all return
+flags. A location EQU also marks a possible entry. A known byte count over
+contiguous data ending in DS 0 does not expose a computed code pointer.
+Code-address arithmetic in expressions, external monitor transfers and
+indirect jumps still disable return refinement for the program. Scalar DW
+vectors assume dispatch to the listed address. Runtime modifications to
+that address require separate review.
 
 The PSW lowering always performs the source stack transfer. It restores A
 and flags only when needed. AND may borrow DL when E is dead. DAA may borrow
 DX when both D and E are dead. The branch pass measures from the end of the
 prospective short instruction, excludes removed transfers and repeats until
-no more branches shrink. Variable layout and ambiguous labels block shortening.
+no more branches shrink. Fixed DB items and scalar DW items count toward
+distance. Variable layout, DW strings and ambiguous labels block shortening.
 
 Review implicit page alignment, low-byte pointer arithmetic, numeric/code
 pointers, inline return-address data, self-modification, SS:SP/DI/EI, native

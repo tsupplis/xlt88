@@ -28,7 +28,8 @@ typedef struct source_binding {
 	int code_alignment; /* Align before the first alias of an instruction. */
 	int transparent; /* Zero-width directive within a code alignment group. */
 	const char *problem;
-	int code_value; /* Non-transfer operand may expose a code address. */
+	int opaque_entry; /* Unknown entry outside the direct graph. */
+	int indirect_entry; /* Known destination with unknown caller requirements. */
 } source_binding_t;
 
 typedef struct source_program {

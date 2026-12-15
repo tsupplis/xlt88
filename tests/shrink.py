@@ -38,6 +38,8 @@ again: dcr b
 message: db 'LIMITS OK$'
  end
 '''
+inline = limits.replace(' nop\n' * 127 + 'forward:',
+                        " db '" + 'x'*60 + "',0\n db '" + 'y'*60 + "',1,2\n dw 0,1\nforward:")
 with tempfile.TemporaryDirectory() as directory:
     work=Path(directory)
     for target in ('msdos','cpm86'):
@@ -50,4 +52,11 @@ with tempfile.TemporaryDirectory() as directory:
                      else (work/'limits.cmd').read_bytes()[384:])
             assert b'\x75\x80' in image and b'\x74\x7f' in image, (target,flavor)
             assert b'LIMITS OK' in execute('limits'), (target,flavor)
+            for gap, expected in ((127, True), (128, False)):
+                text = inline.replace('dw 0,1', 'dw 0,1' + ('\n db 0' if gap == 128 else ''))
+                build('inline',text,flavor)
+                image = ((work/'inline.com').read_bytes() if target == 'msdos'
+                         else (work/'inline.cmd').read_bytes()[384:])
+                assert (b'\x74\x7fxxxx' in image) == expected, (target, flavor, gap)
+                assert b'LIMITS OK' in execute('inline'), (target,flavor,gap)
             print(target,flavor,'near/backward/far branches and flags passed',flush=True)

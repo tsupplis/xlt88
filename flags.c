@@ -93,11 +93,17 @@ effects(const statement_t *stmt)
 
 typedef struct call_summary {
 	unsigned short known, read, pass, depth;
+	int words; /* Words above the saved return address, -1 until a RET is reached. */
 } call_summary_t;
 
-/* Prove a call's return stack untouched. Memory writes might alias the saved
- * return address. Exclude even balanced PUSH/POP. A nested CALL is handled
- * separately only when it returns with its own stack frame intact. */
+static int
+balanced(call_summary_t summary)
+{
+	return summary.known && summary.words == 0;
+}
+
+/* Memory writes might alias the saved return address. PUSH and POP are
+ * handled separately by tracking the stack depth required at each join. */
 static int
 stack_neutral(const statement_t *stmt)
 {
@@ -131,10 +137,10 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
     call_summary_t *summary, const effects_t *steps)
 {
 	/* Saturate recursive call chains instead of assuming they return. */
-	enum { max_depth = 8 };
+	enum { max_depth = 8, max_words = 32 };
 	int changed;
 	for (size_t i = 0; i < source->count; ++i)
-		summary[i] = (call_summary_t){1, live_all, live_all, 0};
+		summary[i] = (call_summary_t){1, live_all, live_all, 0, -1};
 	do {
 		changed = 0;
 		for (size_t i = source->count; i-- > 0;) {
@@ -143,13 +149,25 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
 			const char *op = stmt->opcode;
 			call_summary_t value = {0};
 			unsigned use = steps[i].use, kill = steps[i].kill;
-			if (node->kind == flow_return) value = (call_summary_t){1, 0, live_all, 0};
+			if (node->kind == flow_return) value = (call_summary_t){1, 0, live_all, 0, 0};
 			else if (node->kind == flow_branch && node->target >= 0) value = summary[node->target];
-			else if (node->kind == flow_next && stack_neutral(stmt) && node->next >= 0) value = summary[node->next];
+			else if (node->kind == flow_next && node->next >= 0) {
+				value = summary[node->next];
+				/* Work backwards. A POP needs a saved word, and a PUSH
+				 * must supply a word consumed before every return. */
+				if (!strcmp(op, "pop")) {
+					if (value.words >= 0 && ++value.words > max_words) value.known = 0;
+				}
+				else if (!strcmp(op, "push")) {
+					if (!value.words) value.known = 0;
+					else if (value.words > 0) --value.words;
+				}
+				else if (!stack_neutral(stmt)) value.known = 0;
+			}
 			else if (node->kind == flow_call && node->target >= 0 && node->next >= 0) {
 				call_summary_t callee = summary[node->target];
 				value = summary[node->next];
-				value.known &= callee.known && callee.depth < max_depth;
+				value.known &= callee.known && callee.words <= 0 && callee.depth < max_depth;
 				if (value.depth <= callee.depth) value.depth = callee.depth + 1;
 				value.read = callee.read | (callee.pass & value.read);
 				value.pass &= callee.pass;
@@ -157,6 +175,8 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
 			if ((node->kind == flow_return || node->kind == flow_branch || node->kind == flow_call) && node->conditional) {
 				call_summary_t skipped = node->next >= 0 ? summary[node->next] : (call_summary_t){0};
 				value.known &= skipped.known;
+				if (value.words < 0) value.words = skipped.words;
+				else if (skipped.words >= 0 && skipped.words != value.words) value.known = 0;
 				if (value.depth < skipped.depth) value.depth = skipped.depth;
 				value.read |= skipped.read;
 				value.pass |= skipped.pass;
@@ -164,14 +184,93 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
 			}
 			value.read = use | (value.read & ~kill);
 			value.pass &= ~kill;
-			if (!value.known) value = (call_summary_t){0, live_all, live_all, max_depth};
+			if (!value.known) value = (call_summary_t){0, live_all, live_all, max_depth, -1};
 			if (value.known != summary[i].known || value.depth != summary[i].depth ||
+			    value.words != summary[i].words ||
 			    value.read != summary[i].read || value.pass != summary[i].pass) {
 				summary[i] = value;
 				changed = 1;
 			}
 		}
 	} while (changed);
+}
+
+typedef struct return_path {
+	unsigned char need, incoming;
+} return_path_t;
+
+/* Unbounded entries invalidate the caller set. Exact vectors contribute
+ * all flags at their destinations in return_masks instead. */
+static int
+bounded_entries(const source_program_t *source, const flow_graph_t *graph)
+{
+	if (!source->bindings) return 0;
+	for (size_t i = 0; i < source->count; ++i) {
+		const flow_node_t *node = &graph->nodes[i];
+		const source_binding_t *b = &source->bindings[i];
+		if (b->opaque_entry || b->problem || node->kind == flow_indirect) return 0;
+	}
+	return 1;
+}
+
+/* Carry the caller's flag requirements forward to each possible RET.
+ * The marker distinguishes a proven empty mask from a disconnected entry.
+ * Start each loop with actual caller requirements. Propagate them to a
+ * fixed point before letting backward liveness rely on a missing bit. */
+static int
+return_masks(const source_program_t *source, const flow_graph_t *graph,
+    const call_summary_t *summary, const unsigned short *before, return_path_t *paths)
+{
+	enum { reached = flag_all + 1, targeted = reached << 1 };
+	int changed = 0, revisit;
+	for (size_t i = 0; i < source->count; ++i) {
+		const flow_node_t *node = &graph->nodes[i];
+		if (node->target < 0) continue;
+		if (node->kind == flow_call) {
+			unsigned need = node->next >= 0 && balanced(summary[node->target]) ?
+			    before[node->next] & flag_all : flag_all;
+			paths[node->target].incoming |= reached | need;
+		}
+		else paths[node->target].incoming |= targeted;
+	}
+	do {
+		unsigned fall = reached | flag_all;
+		revisit = 0;
+		for (size_t i = 0; i < source->count; ++i) {
+			const flow_node_t *node = &graph->nodes[i];
+			const statement_t *stmt = &source->records[i].statement;
+			unsigned entry = fall | paths[i].incoming;
+			if (source->bindings[i].indirect_entry) entry |= reached | flag_all;
+			/* A branch target can still be waiting for a backward edge.
+			 * A disconnected instruction has unknown entry conditions. */
+			if (!entry && *stmt->opcode && strcmp(stmt->opcode, "equ"))
+				entry = reached | flag_all;
+			paths[i].incoming = entry;
+			if (node->kind == flow_branch && node->target >= 0 && (entry & reached)) {
+				return_path_t *dest = &paths[node->target];
+				if ((entry & ~dest->incoming) && (size_t)node->target < i) revisit = 1;
+				dest->incoming |= entry;
+			}
+			/* A region can start at startup or after inline data. */
+			if (node->kind == flow_barrier) fall = reached | flag_all;
+			else if (node->next < 0) fall = 0;
+			else if ((node->kind == flow_next && !stack_neutral(stmt) &&
+			    (!summary[i].known || summary[i].words < 0)) ||
+			    (node->kind == flow_call && (node->target < 0 || !balanced(summary[node->target]))))
+				fall = reached | flag_all;
+			else fall = entry;
+		}
+	} while (revisit);
+	for (size_t i = 0; i < source->count; ++i) {
+		unsigned entry = paths[i].incoming;
+		paths[i].incoming = 0;
+		unsigned need = (entry & reached) ? entry & flag_all : flag_all;
+		if (need != paths[i].need) {
+			paths[i].need = need;
+			changed = 1;
+		}
+	}
+	return changed;
 }
 
 int
@@ -182,11 +281,13 @@ live_plan(const source_program_t *source, unsigned short **after)
 	unsigned short *result = calloc(count ? count : 1, sizeof(*result));
 	effects_t *steps = calloc(count ? count : 1, sizeof(*steps));
 	call_summary_t *summary = calloc(count ? count : 1, sizeof(*summary));
+	return_path_t *paths = NULL;
 	flow_graph_t graph = {0};
 	int changed;
 
 	*after = NULL;
-	if (!steps || !before || !result || !summary || !flow_build(source, &graph)) {
+	if (!steps || !before || !result || !summary || !flow_build(source, &graph) ||
+	    (bounded_entries(source, &graph) && !(paths = calloc(count ? count : 1, sizeof(*paths))))) {
 		free(steps);
 		free(before);
 		free(result);
@@ -196,6 +297,7 @@ live_plan(const source_program_t *source, unsigned short **after)
 	}
 	for (size_t i = 0; i < count; ++i) {
 		before[i] = live_all;
+		if (paths) paths[i].need = flag_all;
 		if (graph.nodes[i].kind == flow_next)
 			steps[i] = effects(&source->records[i].statement);
 	}
@@ -203,7 +305,7 @@ live_plan(const source_program_t *source, unsigned short **after)
 	/* Start conservatively live. A value becomes dead only once every
 	 * successor proves it overwritten before observation; loops converge. */
 	do {
-		changed = 0;
+		changed = paths && return_masks(source, &graph, summary, before, paths);
 		for (size_t i = count; i-- > 0;) {
 			const source_record_t *record = &source->records[i];
 			const statement_t *stmt = &record->statement;
@@ -215,25 +317,30 @@ live_plan(const source_program_t *source, unsigned short **after)
 				unsigned short taken = node->target >= 0 ? before[node->target] : live_all;
 				live = !strcmp(op, "jmp") ? taken : live | taken;
 			}
+			if (paths && node->kind == flow_return) {
+				unsigned returned = (live_all & ~flag_all) | paths[i].need;
+				live = node->conditional ? live | returned : returned;
+			}
 			result[i] = live;
 			if (record->problem || node->kind == flow_barrier) live = live_all;
 			else if (node->kind == flow_call) {
 				/* A proved call uses this continuation. Otherwise retain
-				 * the shared-entry plan, whose RET keeps every value live.
+				 * the shared-entry plan with conservative return requirements.
 				 * Conditional calls also account for their skipped path. */
 				unsigned short entry = node->target >= 0 ? before[node->target] : live_all;
-				if (node->target >= 0 && summary[node->target].known)
+				if (node->target >= 0 && balanced(summary[node->target]))
 					entry = summary[node->target].read | (live & summary[node->target].pass);
 				live = !strcmp(op, "call") ? entry : live | entry;
 			}
 			else if (node->kind == flow_next)
 				live = steps[i].use | (live & ~steps[i].kill);
-			else if (!is_branch) live = live_all;
-			if ((is_branch || node->kind == flow_call) && node->conditional)
+			else if (!is_branch && !(paths && node->kind == flow_return)) live = live_all;
+			if ((is_branch || node->kind == flow_call || node->kind == flow_return) && node->conditional)
 				live |= tested_flag(op);
 			if (before[i] != live) { before[i] = live; changed = 1; }
 		}
 	} while (changed);
+	free(paths);
 	free(steps);
 	free(before);
 	free(summary);

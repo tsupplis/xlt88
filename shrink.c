@@ -98,6 +98,16 @@ bound(const output_t *event)
 		    !strcmp(op, "cli") || !strcmp(op, "sti") || !strcmp(op, "clc") ||
 		    !strcmp(op, "stc") || !strcmp(op, "cmc") || !strcmp(op, "daa")) return 1;
 		return -1;
+	case output_data_bytes: case output_data_words:
+		/* The translator splits initializers into individual events.
+		 * DW strings have assembler-dependent packing. */
+		if (!first->expression || first->expression->kind == expr_list) return -1;
+		if (first->expression->kind == expr_string) {
+			if (event->kind != output_data_bytes) return -1;
+			size_t length = strlen(first->expression->text);
+			return length >= 2 && length <= 129 ? (int)length - 2 : -1;
+		}
+		return event->kind == output_data_bytes ? 1 : 2;
 	case output_comment: case output_line_end: case output_label:
 	case output_internal_definition: case output_equate: return 0;
 	default: return -1;
