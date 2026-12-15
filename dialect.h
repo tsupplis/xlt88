@@ -23,6 +23,7 @@ typedef struct source_record {
 	unsigned long origin_line;
 	char *origin_file; /* Owned; NULL for stream-only sources. */
 	enum source_section section;
+	unsigned int expanded; /* Original ordinal when RMAC groups sections. */
 } source_record_t;
 
 /* Optional, borrowed layout facts for a native translation. Raw and

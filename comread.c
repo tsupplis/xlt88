@@ -11,6 +11,8 @@ typedef struct com_image {
 	unsigned char pointer[com_limit]; /* Reviewed or inferred LXI pointer sites. */
 	unsigned char width[com_limit]; /* Nonzero only at record boundaries. */
 	unsigned char label[com_limit + 1];
+	unsigned char word_use[com_limit]; /* Distinguish dispatch slots from data pointers. */
+	unsigned char examined[com_limit]; /* Bound provenance walks to one per decoded site. */
 	const char *note[com_limit];
 	unsigned char hazard[com_limit]; /* Direct writes to code/pointer slots, or CP/M vectors. */
 	unsigned end;
@@ -364,6 +366,108 @@ inline_target(const com_image_t *image, unsigned pc, unsigned resume, unsigned *
 	return -1;
 }
 
+typedef struct com_entry { unsigned pc; com_hint_t hint; } com_entry_t;
+
+/* A word is an entry only if an actual transfer consumes it. Check both
+ * bytes of the slot and the first instruction before changing either region. */
+static int
+valid_entry(const com_image_t *image, unsigned entry, unsigned slot)
+{
+	com_instruction_t target;
+	if (entry < com_origin || entry >= image->end ||
+	    !decode(image->bytes+entry, &target) || target.width > image->end-entry) return 0;
+	if (slot && entry < slot+2 && entry+target.width > slot) return 0;
+	if (image->kind[entry]) return image->kind[entry] == 1 && image->width[entry] == target.width;
+	for (unsigned i = 1; i < target.width; ++i)
+		if (image->kind[entry+i]) return 0;
+	return 1;
+}
+
+static void
+enqueue(com_entry_t *queue, unsigned *tail, unsigned char *queued, unsigned entry, int via_hl)
+{
+	if (queued[entry]) return;
+	queue[*tail].pc = entry;
+	com_hint_init(&queue[*tail].hint);
+	if (via_hl) {
+		queue[*tail].hint.reg[4] = entry >> 8;
+		queue[*tail].hint.reg[5] = entry & 255;
+	}
+	++*tail;
+	queued[entry] = 1;
+}
+
+/* Follow word loads, including two separate byte loads, after all current
+ * direct paths have been decoded. A later pass can discover further entries
+ * exposed by the newly reached code. */
+static unsigned
+indirect_entries(com_image_t *image, com_entry_t *queue, unsigned *tail, unsigned char *queued)
+{
+	unsigned data = 0;
+	for (unsigned pc = com_origin; pc+2 < image->end; ++pc) {
+		unsigned op = image->bytes[pc], consumer = 0;
+		if (image->kind[pc] != 1 || image->width[pc] != 3 ||
+		    (op != 0x2a && (op & 0xcf) != 1) || image->examined[pc]) continue;
+		image->examined[pc] = 1;
+		unsigned addr = image->bytes[pc+1] | (image->bytes[pc+2] << 8);
+		if (addr < com_origin || addr >= image->end) continue;
+		if (op != 0x2a && com_ptr_used(image->bytes, image->kind, image->width,
+		    image->end, pc, &consumer) == com_jump && valid_entry(image, addr, 0)) {
+			image->pointer[pc] = image->label[addr] = 1;
+			image->note[consumer] = "candidate indirect entry from LXI; review stack and storage aliases";
+			enqueue(queue, tail, queued, addr, image->bytes[consumer] == 0xe9);
+		}
+		if (addr+1 >= image->end || (op != 0x2a && op != 0x21)) continue;
+		int known = image->word_use[addr];
+		if (!known && (image->kind[addr] || image->kind[addr+1] ||
+		    queued[addr] || queued[addr+1])) continue;
+		int use = com_word_used(image->bytes, image->kind, image->width, image->end, pc, &consumer);
+		if (use != com_jump && use != com_message && use != com_memory) continue;
+		unsigned entry = image->bytes[addr] | (image->bytes[addr+1] << 8);
+		if (use == com_jump) {
+			if (!valid_entry(image, entry, addr)) continue;
+			enqueue(queue, tail, queued, entry, image->bytes[consumer] == 0xe9);
+		} else if (entry < com_origin || entry >= image->end ||
+		    image->kind[entry] || entry == addr || entry == addr+1) continue;
+		/* A later jump through a previously dereferenced slot still
+		 * reaches code. Classify the slot and count its bytes once. */
+		if (use == com_jump)
+			image->note[consumer] = "candidate indirect entry from a loaded pointer; review runtime writes";
+		if (!known || use == com_jump || (known == com_memory && use == com_message))
+			image->word_use[addr] = use;
+		if (known) continue;
+		image->kind[addr] = image->kind[addr+1] = 3;
+		image->width[addr] = 2;
+		image->label[addr] = image->label[entry] = 1;
+		image->note[addr] = "initial indirect pointer; review runtime writes and additional destinations";
+		data += 2;
+	}
+	return data;
+}
+
+/* Never let a data candidate hide a competing decode or its diagnostics.
+ * Do this only after indirect destinations have been explored. */
+static unsigned
+data_range(com_image_t *image, unsigned first, unsigned end, int message)
+{
+	if (message) {
+		end = first;
+		while (end < image->end && end-first < 4096 && image->bytes[end] != '$') ++end;
+		if (end == image->end || end-first >= 4096) return 0;
+		++end;
+	}
+	if (end <= first || end > image->end) return 0;
+	for (unsigned i = first; i < end; ++i)
+		if (image->kind[i] || image->note[i]) return 0;
+	for (unsigned i = first; i < end; ++i) {
+		image->kind[i] = 2;
+		image->width[i] = 1;
+	}
+	image->note[first] = message ? "candidate BDOS 9 string; check delimiter and runtime writes" :
+	    "candidate sentinel scan; check loop stride, terminator and runtime writes";
+	return end-first;
+}
+
 /* A bounded work list follows direct transfers and literal/initial-pointer
  * candidates. Bytes not reached remain unknown: they may contain indirect
  * entries or tables. Call continuations and inferred data need review too;
@@ -371,7 +475,6 @@ inline_target(const com_image_t *image, unsigned pc, unsigned resume, unsigned *
 static int
 discover(com_image_t *image, FILE *map, FILE *diagnostics)
 {
-	typedef struct com_entry { unsigned pc; com_hint_t hint; } com_entry_t;
 	com_entry_t *queue = malloc(com_limit * sizeof(*queue));
 	unsigned char *queued = calloc(com_limit, 1);
 	unsigned head = 0, tail = 0, code = 0, data = 0;
@@ -421,28 +524,6 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 			if (op == 0xe3) image->note[pc] = "XTHL may access inline return-address data; review call fall-through classification";
 			if (op >= 0xcf && (op & 7) == 7) image->note[pc] = "RST monitor service requires a manual port";
 			int candidate = com_hint_step(&hint, image->bytes + pc);
-			/* LHLD slot / PCHL consumes a word as an indirect entry address.
-			 * Recover its initial value only: runtime writes can change it.
-			 * Never reinterpret an already discovered instruction as a table. */
-			if (op == 0x2a && pc+width < image->end && image->bytes[pc+width] == 0xe9 &&
-			    destination >= com_origin && destination+1 < image->end &&
-			    !image->kind[destination] && !image->kind[destination+1] &&
-			    (destination+1 < pc || destination > pc+width)) {
-				unsigned entry = image->bytes[destination] | (image->bytes[destination+1] << 8);
-				com_instruction_t target;
-				if (entry >= com_origin && entry < image->end &&
-				    entry != destination && entry != destination+1 &&
-				    (!image->kind[entry] || (image->kind[entry] == 1 && image->width[entry])) &&
-				    decode(image->bytes+entry, &target) && target.width <= image->end-entry) {
-					image->kind[destination] = image->kind[destination+1] = 3;
-					image->width[destination] = 2;
-					image->label[destination] = 1;
-					hint.reg[4] = entry >> 8;
-					hint.reg[5] = entry & 255;
-					data += 2;
-					image->note[destination] = "initial indirect pointer; review runtime writes and additional destinations";
-				}
-			}
 			if (candidate >= com_origin && (unsigned)candidate < image->end) {
 				image->label[candidate] = 1;
 				if (!queued[candidate]) {
@@ -502,23 +583,18 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 		 * arbitrary constants that merely resemble code addresses. Repeat
 		 * after newly reached paths, with each entry queued at most once. */
 		if (head == tail) {
+			data += indirect_entries(image, queue, &tail, queued);
 			for (unsigned at = com_origin; at+5 < image->end; ++at) {
 				unsigned entry, slot;
 				if (image->kind[at] != 1 || image->width[at] != 3 || image->bytes[at] != 0x21 ||
 				    image->kind[at+3] != 1 || image->width[at+3] != 3 || image->bytes[at+3] != 0x22) continue;
 				entry = image->bytes[at+1] | (image->bytes[at+2] << 8);
 				slot = image->bytes[at+4] | (image->bytes[at+5] << 8);
-				if (image->kind[slot] != 3 || image->width[slot] != 2 ||
-				    entry < com_origin || entry >= image->end ||
-				    (image->kind[entry] && (image->kind[entry] != 1 || !image->width[entry]))) continue;
+				if (image->word_use[slot] != com_jump || !valid_entry(image, entry, slot)) continue;
 				image->pointer[at] = 1;
 				image->label[entry] = 1;
 				image->note[at] = "address stored into indirect pointer; candidate destination recovered, review other writes";
-				if (!queued[entry]) {
-					queue[tail].pc = entry;
-					com_hint_init(&queue[tail++].hint);
-					queued[entry] = 1;
-				}
+				enqueue(queue, &tail, queued, entry, 0);
 			}
 		}
 	}
@@ -527,15 +603,42 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 	/* Add candidate relocations only for values actually used as addresses.
 	 * Unknown out-of-image storage remains numeric until layout is supplied. */
 	for (unsigned pc = com_origin; pc+2 < image->end; ++pc) {
-		unsigned address;
-		if (image->kind[pc] != 1 || image->width[pc] != 3 || (image->bytes[pc] & 0xcf) != 1) continue;
+		unsigned address, consumer = 0;
+		if (image->kind[pc] != 1 || image->width[pc] != 3) continue;
+		if ((image->bytes[pc] & 0xcf) != 1) continue;
 		address = image->bytes[pc+1] | (image->bytes[pc+2] << 8);
 		if (address < com_origin || address > image->end ||
 		    (address < image->end && image->kind[address] == 1 && !image->width[address])) continue;
-		if (com_ptr_used(image->bytes, image->kind, image->width, image->end, pc)) {
+		int use = com_ptr_used(image->bytes, image->kind, image->width, image->end, pc, &consumer);
+		if (use) {
+			if (use == com_message) data += data_range(image, address, 0, 1);
+			else if (use == com_memory)
+				data += data_range(image, address, com_scan_end(image->bytes, image->kind,
+				    image->width, image->end, pc), 0);
 			image->pointer[pc] = 1;
 			image->label[address] = 1;
 			image->note[pc] = "LXI used as address; candidate ptr annotation added, review other uses and aliasing";
+		}
+	}
+	/* A high-byte reference requires its own label. A single DW cannot
+	 * express it. Leave both bytes for review instead of emitting a map
+	 * that rejects its own address when supplied back to the reader. */
+	for (unsigned pc = com_origin; pc < image->end; ++pc) {
+		if (image->kind[pc] != 1 || image->width[pc] != 3 ||
+		    (image->bytes[pc] & 0xcf) == 1) continue;
+		unsigned address = image->bytes[pc+1] | (image->bytes[pc+2] << 8);
+		image->label[address] = 1;
+	}
+	for (unsigned slot = com_origin; slot < image->end; ++slot) {
+		if (!image->word_use[slot]) continue;
+		if (image->label[slot+1]) {
+			image->kind[slot] = image->kind[slot+1] = 0;
+			image->width[slot] = 0;
+			image->note[slot] = "pointer high byte separately referenced; review split relocation";
+			data -= 2;
+		} else if (image->word_use[slot] == com_message) {
+			unsigned address = image->bytes[slot] | (image->bytes[slot+1] << 8);
+			data += data_range(image, address, 0, 1);
 		}
 	}
 	port_hazards(image);

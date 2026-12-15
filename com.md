@@ -20,8 +20,11 @@ instruction analysis tracks return-address adjustments for inline arguments;
 literal/register/stack hints can recover stack-loaded entries and inline jump
 targets. Two consecutive low/high byte reads traced from the saved return
 address to PCHL can produce a relocatable `word` candidate. Matching literal
-values alone are insufficient. LHLD/PCHL also identifies an initial pointer word
-and its candidate destination; runtime writes may add or replace destinations.
+values alone are insufficient. Discovery also follows an LHLD word or ordered
+low and high byte reads through an LXI H cursor. Register copies, XCHG and
+stack saves can carry these bytes to PCHL, a stack-based return, a memory
+access or a BDOS print call. Only a control transfer establishes a code
+candidate. A separate reference to the high byte leaves the word unresolved.
 No application names or fixed helper addresses are recognized.
 
 These are candidate classifications. Nested-call and indirect-entry hints
@@ -34,6 +37,27 @@ as quoted text within each bounded DB run; quotes, controls and high bytes stay
 numeric. Printable runs can extend to 64 bytes without crossing a label or
 classification boundary. This improves readability without classifying printable bytes as data.
 Native emission remains blocked for unreviewed recovery.
+
+### Data and pointer candidates
+
+* BDOS function 9 establishes a candidate string through its first dollar
+  sign. The selector and DE address must reach the call or tail jump.
+* A loop can establish a table or message boundary when it reads consecutive
+  bytes through HL, compares a byte with a known delimiter and loops back
+  over those reads. The scan follows at most 64 instructions and eight
+  helper calls. Character output loops can assume BDOS 2 preserves E.
+  Check that assumption and any helper's effect on the cursor.
+* Both searches stop within 4,096 bytes. Missing terminators, competing
+  code or conflicting diagnostics leave the proposed range unclassified.
+* An LXI pointer can survive one direct SHLD spill and a matching LHLD
+  reload. Overlapping writes, unknown indirect stores and calls invalidate
+  the spill. Pointer searches have a 512-instruction budget and follow up
+  to eight nested calls. Adjusted pointers can still identify an LXI
+  relocation but cannot establish an exact jump or string start.
+* Writable slots can change at runtime. Initial destinations and recognized
+  replacements are candidates. Check additional writes and aliasing.
+
+### Reviewing a map
 
 Review the generated listing and map: correct candidate code ranges, replace
 `unknown` with `code`, `data` or `word`, and add `ptr` at LXI instructions that
@@ -90,11 +114,21 @@ arithmetic require manual review. Discovery does not resolve those constructs.
 All 244 documented opcodes decode. Small reviewed programs execute across all
 eight emitter/OS combinations. Tests include relocated inline-argument helpers,
 inline dispatch, stack-loaded entries, SP resets and large unresolved regions.
-## VTL-2 end-to-end acceptance
+## COM regression examples
+
+The original CP/M assembler reproduces all three binaries byte for byte
+from their recovered listings. The counts cover unclassified bytes in the
+draft maps.
+
+| Program | Before | Now | Review |
+| --- | ---: | ---: | --- |
+| HELLO | 30 | 0 | The output loop identifies the full message. The unchanged map passes execution checks on both targets and all four emitters. |
+| TST8080 | 130 | 2 | Three BDOS messages recovered. The final two bytes still need review. |
+| VTL-2 | 706 | 669 | The decimal table and both messages are classified. One padding and storage range remains. |
 
 `make vtlbench` assembles the unchanged source with real CP/M ASM80, recovers
-ASM80 from its COM and checks byte-identical reassembly. The generated map is
-reviewed for three non-code ranges and the 0800h fixed variable layout. Pointer
+ASM80 from its COM and checks byte-identical reassembly. The only map edit
+splits the remaining range at the 0800h fixed variable origin. Pointer
 sites come from analysis, not a list embedded in the test or translator.
 COM-input and source-input native translations produce identical transcripts
 for arithmetic, stored programs, multi-record script input and return to console,

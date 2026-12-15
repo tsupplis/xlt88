@@ -96,6 +96,8 @@ typedef struct pointer_use {
 	unsigned char stack[16][2];
 	unsigned depth;
 	com_hint_t literals;
+	unsigned slot; /* One exact two-byte SHLD spill, zero if lost. */
+	int adjusted; /* Interior references do not identify the original entry. */
 } pointer_use_t;
 
 static int
@@ -112,37 +114,63 @@ pointer_pair(const pointer_use_t *state, unsigned pair)
 static int
 pointer_path(const unsigned char *bytes, const unsigned char *kind,
     const unsigned char *width, unsigned end, unsigned pc, pointer_use_t state,
-    unsigned nesting, unsigned *budget)
+    unsigned nesting, unsigned *budget, unsigned *consumer)
 {
 	while (*budget && pc >= 0x100 && pc < end && kind[pc] == 1 && width[pc]) {
 		unsigned op = bytes[pc], next = pc+width[pc], pair = (op >> 4) & 3, reg = (op >> 3) & 7;
 		unsigned destination = width[pc] == 3 ? bytes[pc+1] | (bytes[pc+2] << 8) : 0;
 		--*budget;
+		*consumer = pc;
+		if (op == 0xe9 && pointer_pair(&state, 2))
+			return state.adjusted ? com_address : com_jump;
+		if ((op == 0xc9 || (op >= 0xc0 && (op & 7) == 0)) && state.depth &&
+		    state.stack[state.depth-1][0] == 1 && state.stack[state.depth-1][1] == 2)
+			return state.adjusted ? com_address : com_jump;
 		if (destination == 5 && (op == 0xc3 || op == 0xcd ||
 		    (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4))) && pointer_pair(&state, 1)) {
 			int service = state.literals.reg[1];
+			if (service == 9 && !state.adjusted) return com_message;
 			if (service == 9 || service == 10 || service == 26 ||
 			    (service >= 15 && service <= 23) || service == 30 ||
-			    (service >= 33 && service <= 36) || service == 40) return 1;
+			    (service >= 33 && service <= 36) || service == 40) return com_address;
 		}
-		com_hint_step(&state.literals, bytes+pc);
+		/* Preserve the spill only while no intervening store can
+		 * overlap it. An unknown indirect store may alias either byte. */
+		if (op == 0x22 && destination >= 0x100 && destination+1 < end && pointer_pair(&state, 2))
+			state.slot = destination;
+		else if (state.slot && (((op == 0x32 || op == 0x22) &&
+		    (destination == state.slot || destination == state.slot+1 ||
+		    (op == 0x22 && destination+1 == state.slot))) ||
+		    op == 2 || op == 0x12 || op == 0x34 || op == 0x35 || op == 0x36 ||
+		    (op >= 0x70 && op <= 0x77) || op == 0xcd || (op >= 0xc0 && (op & 7) == 4)))
+			state.slot = 0;
+		if (op < 0x40 && ((op & 15) == 3 || (op & 15) == 11) && pair < 3 &&
+		    (state.reg[pair*2] || state.reg[pair*2+1])) state.adjusted = 1;
+		int call = op == 0xcd || (op >= 0xc0 && (op & 7) == 4);
+		if (!call) com_hint_step(&state.literals, bytes+pc);
 		if ((op >= 0x40 && op < 0x80 && op != 0x76 && ((op & 7) == 6 || reg == 6)) ||
 		    (op >= 0x80 && op < 0xc0 && (op & 7) == 6) ||
 		    op == 0x34 || op == 0x35 || op == 0x36 || op == 0xe9 || op == 0xf9) {
-			if (pointer_pair(&state, 2)) return 1;
+			if (pointer_pair(&state, 2))
+				return state.adjusted || op == 0xf9 ? com_address : com_memory;
 		}
-		if ((op == 2 || op == 0x0a) && pointer_pair(&state, 0)) return 1;
-		if ((op == 0x12 || op == 0x1a) && pointer_pair(&state, 1)) return 1;
+		if (((op == 2 || op == 0x0a) && pointer_pair(&state, 0)) ||
+		    ((op == 0x12 || op == 0x1a) && pointer_pair(&state, 1)))
+			return state.adjusted ? com_address : com_memory;
 		if (op == 0xc3 || (op >= 0xc0 && (op & 7) == 2)) {
 			if (op == 0xc3) { pc = destination; continue; }
-			if (pointer_path(bytes, kind, width, end, destination, state, nesting, budget)) return 1;
-		} else if (op == 0xcd || (op >= 0xc0 && (op & 7) == 4)) {
+			int use = pointer_path(bytes, kind, width, end, destination, state, nesting, budget, consumer);
+			if (use) return use;
+		} else if (call) {
 			if (nesting < 8 && state.depth < 16) {
 				pointer_use_t callee = state;
+				callee.literals.depth = 0;
 				callee.stack[callee.depth][0] = callee.stack[callee.depth][1] = 0;
 				++callee.depth;
-				if (pointer_path(bytes, kind, width, end, destination, callee, nesting+1, budget)) return 1;
+				int use = pointer_path(bytes, kind, width, end, destination, callee, nesting+1, budget, consumer);
+				if (use) return use;
 			}
+			com_hint_step(&state.literals, bytes+pc);
 			for (unsigned i = 0; i < 8; ++i) state.reg[i] = 0;
 		} else if (op == 0xc9 || op == 0xe9 || op == 0x76 || (op >= 0xc0 && (op & 7) == 7)) return 0;
 		else if (op >= 0x40 && op < 0x80) {
@@ -171,6 +199,9 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 			for (unsigned i = 0; i < 2; ++i) {
 				unsigned char old = state.reg[4+i]; state.reg[4+i] = state.stack[state.depth-1][i]; state.stack[state.depth-1][i] = old;
 			}
+		} else if (op == 0x2a && state.slot && destination == state.slot) {
+			state.reg[4] = 1;
+			state.reg[5] = 2;
 		} else if (op == 0x2a || (op < 0x40 && (op & 15) == 9)) state.reg[4] = state.reg[5] = 0;
 		else if ((op >= 0x80 && op < 0xc0) || (op >= 0xc0 && (op & 7) == 6) ||
 		    op == 0x0a || op == 0x1a || op == 0x3a || op == 0xdb ||
@@ -180,17 +211,14 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 	return 0;
 }
 
-int
-com_ptr_used(const unsigned char *bytes, const unsigned char *kind,
-    const unsigned char *width, unsigned end, unsigned site)
+static void
+prefix(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned site, com_hint_t *literals)
 {
-	pointer_use_t state = {0};
-	unsigned budget = 512, pair = (bytes[site] >> 4) & 3;
-	if (pair == 3) return 1; /* LXI SP explicitly loads a stack address. */
 	/* Replay a bounded straight-line prefix so the selector can precede
 	 * the pointer. Never carry it across a transfer or a data boundary. */
 	unsigned start = site;
-	com_hint_init(&state.literals);
+	com_hint_init(literals);
 	for (unsigned i = 0; i < 16 && start > 0x100; ++i) {
 		unsigned prev = start - 1;
 		while (prev > 0x100 && !width[prev] && start-prev < 3) --prev;
@@ -200,7 +228,130 @@ com_ptr_used(const unsigned char *bytes, const unsigned char *kind,
 		    (op >= 0xc0 && ((op & 7) == 0 || (op & 7) == 2 || (op & 7) == 4 || (op & 7) == 7))) break;
 		start = prev;
 	}
-	for (unsigned pc = start; pc <= site; pc += width[pc]) com_hint_step(&state.literals, bytes+pc);
+	for (unsigned pc = start; pc <= site; pc += width[pc]) {
+		com_hint_step(literals, bytes+pc);
+		if (bytes[pc] == 0xaf || bytes[pc] == 0x97) literals->reg[7] = 0;
+	}
+}
+
+int
+com_ptr_used(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned end, unsigned site, unsigned *consumer)
+{
+	pointer_use_t state = {0};
+	unsigned budget = 512, pair = (bytes[site] >> 4) & 3;
+	if (pair == 3) return com_address; /* LXI SP explicitly loads a stack address. */
+	prefix(bytes, kind, width, site, &state.literals);
 	state.reg[pair*2] = 1; state.reg[pair*2+1] = 2;
-	return pointer_path(bytes, kind, width, end, site+3, state, 0, &budget);
+	return pointer_path(bytes, kind, width, end, site+3, state, 0, &budget, consumer);
+}
+
+/* Seed provenance from a word load, or two ordered byte reads through
+ * an HL cursor. No literal is read from the slot until a use is found. */
+int
+com_word_used(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned end, unsigned site, unsigned *consumer)
+{
+	pointer_use_t state = {0};
+	unsigned budget = 512, pc = site+3;
+	prefix(bytes, kind, width, site, &state.literals);
+	if (bytes[site] == 0x2a) {
+		state.reg[4] = 1;
+		state.reg[5] = 2;
+	} else {
+		if (bytes[site] != 0x21 || pc+2 >= end) return com_none;
+		for (unsigned i = pc; i < pc+3; ++i)
+			if (kind[i] != 1 || width[i] != 1) return com_none;
+		if ((bytes[pc] & 0xc7) != 0x46 || bytes[pc+1] != 0x23 ||
+		    (bytes[pc+2] & 0xc7) != 0x46) return com_none;
+		unsigned low = (bytes[pc] >> 3) & 7, high = (bytes[pc+2] >> 3) & 7;
+		if (low == high || (low >= 4 && low <= 6) || high == 6) return com_none;
+		state.reg[low] = 2;
+		state.reg[high] = 1;
+		for (unsigned i = pc; i < pc+3; ++i) com_hint_step(&state.literals, bytes+i);
+		pc += 3;
+	}
+	return pointer_path(bytes, kind, width, end, pc, state, 0, &budget, consumer);
+}
+
+/* A loop may start with saves and copies before the first read.
+ * Do not treat a cursor reset or a branch into an operand as a scan. */
+static int
+scan_head(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned dest, unsigned first)
+{
+	if (dest > first || first-dest > 32) return 0;
+	for (; dest < first; ++dest) {
+		unsigned op = bytes[dest];
+		if (kind[dest] != 1 || width[dest] != 1) return 0;
+		if (op == 0 || (op & 0xcf) == 0xc5) continue;
+		if (op < 0x40 || op >= 0x60 || (op & 7) == 6) return 0;
+	}
+	return 1;
+}
+
+/* Recover a bounded sentinel scan through an LXI H cursor. Require a
+ * contiguous sequence of reads, a comparison of the last byte, and a
+ * back edge covering those reads. A saved cursor can survive a call.
+ * These are initial-image candidates, never a promise about later writes. */
+unsigned
+com_scan_end(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned end, unsigned site)
+{
+	com_hint_t state;
+	unsigned pc = site+3, start = bytes[site+1] | (bytes[site+2] << 8);
+	unsigned first = 0, used = 0, calls = 0, recent = 8;
+	if (bytes[site] != 0x21 || start < 0x100 || start >= end || kind[start]) return 0;
+	prefix(bytes, kind, width, site, &state);
+	for (unsigned step = 0; step < 64 && pc < end && pc >= 0x100 && kind[pc] == 1 && width[pc]; ++step) {
+		unsigned op = bytes[pc], next = pc+width[pc];
+		if ((op & 0xc7) == 0x46 && op != 0x76) {
+			if (start+used >= end || pair_value(&state, 2) != (int)(start+used)) return 0;
+			if (!used) first = pc;
+			++used;
+			recent = (op >> 3) & 7;
+		} else if (op == 0xcd && !used && calls++ < 8) {
+			pc = bytes[pc+1] | (bytes[pc+2] << 8);
+			state.depth = 0;
+			continue;
+		} else if (op == 0xc3 || op == 0xc9 || op == 0xe9 || op == 0x76 ||
+		    (op >= 0xc0 && ((op & 7) == 0 || (op & 7) == 2 || (op & 7) == 4 || (op & 7) == 7))) return 0;
+		else if (recent < 4 && op == 0x78 + recent) recent = 7; /* MOV A,r */
+		else if (op == 0xcd && recent == 3 && state.reg[1] == 2 &&
+		    bytes[pc+1] == 5 && !bytes[pc+2]) {
+			/* Output loops may rely on BDOS 2 retaining E. Keep only
+			 * this byte tag. Literal registers are clobbered as usual. */
+		} else if (op != 0 && op != 0xe5 && op != 0xe1 && op != 0x23 &&
+		    !(op == 0x0e && recent != 1)) recent = 8;
+		com_hint_step(&state, bytes+pc);
+		if (op == 0xaf || op == 0x97) state.reg[7] = 0;
+		pc = next;
+		if (recent != 7 || pc >= end || kind[pc] != 1 || !width[pc]) continue;
+
+		unsigned test = bytes[pc], branch = pc+width[pc];
+		int stop;
+		if (test == 0xfe) stop = bytes[pc+1];
+		else if (test >= 0xb8 && test <= 0xbb) stop = state.reg[test & 7];
+		else if (test == 0xb7 || test == 0xa7) stop = 0;
+		else continue;
+		if (stop < 0 || branch >= end || kind[branch] != 1 || width[branch] != 3) return 0;
+		unsigned dest = bytes[branch+1] | (bytes[branch+2] << 8);
+		int cursor = pair_value(&state, 2);
+		if (cursor <= (int)start || (unsigned)cursor < start+used-1 || (unsigned)cursor > start+used) return 0;
+		unsigned stride = (unsigned)cursor-start;
+		if (bytes[branch] == 0xc2) {
+			if (dest < site+3 || !scan_head(bytes, kind, width, dest, first)) return 0;
+		} else if (bytes[branch] == 0xca && dest > branch+3 && stride == 1) {
+			/* A character output helper can precede the back edge. */
+			unsigned back = branch+3;
+			if (back < end && bytes[back] == 0xcd && width[back] == 3) back += 3;
+			if (back+2 >= end || back+3 > dest || kind[back] != 1 ||
+			    width[back] != 3 || bytes[back] != 0xc3 ||
+			    (unsigned)(bytes[back+1] | (bytes[back+2] << 8)) != first) return 0;
+		} else return 0;
+		for (unsigned i = start+used-1; i < end && i-start < 4096; i += stride)
+			if (bytes[i] == stop) return i+1;
+		return 0;
+	}
+	return 0;
 }

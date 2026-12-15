@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "trans.h"
+#include "listing.h"
 #include "asm86.h"
 #include "masm.h"
 #include "drasm86.h"
@@ -86,7 +87,7 @@ stage_output(const char *path, char **temporary)
 	memcpy(*temporary + directory, "xlXXXXXX", sizeof("xlXXXXXX"));
 	fd = mkstemp(*temporary);
 	if (fd < 0) return NULL;
-	stream = fdopen(fd, "wb");
+	stream = fdopen(fd, "w+b");
 	if (!stream) close(fd);
 	return stream;
 }
@@ -109,6 +110,12 @@ usage(FILE *out)
 	    "  --state-out=names.sym                Write symbol naming state\n"
 	    "  --com-map=layout.map                 COM code/data/pointer annotations\n"
 	    "  --opt-report                         Explain native optimizations on stdout\n"
+	    "  --trace-blocks                       Show control flow and register/flag liveness\n"
+	    "  --list-80                            List expanded source and 8080 addresses\n"
+	    "  --list-86                            List assembly with source record numbers\n"
+	    "  --[no-]short-jumps                   Enable (default) or disable jump shortening\n"
+	    "  --return-flags=auto|all|unused       Infer (default), preserve or assume unused\n"
+	    "  --directives                         Read B/J/R/80/86 and NO forms in ;[...] lines\n"
 	    "  --help                              Show this help\n"
 	    "\nOutput: .a86 selects ASM86; .asm and other extensions select NASM.\n"
 	    "Explicit --emit takes precedence. Extensions never select the OS or input reader.\n"
@@ -165,6 +172,8 @@ main(int argc, char *argv[])
 	emitter_t emitter = nasm_emitter;
 	target_program_t target_program = {0};
 	source_program_t program = {0};
+	control_t options = {0}, *controls = NULL;
+	int configured = 0, directives = 0, blocks = 0, assembly = 0, listing = 0;
 	opt_report_t report = { .source = &program };
 	symbol_table_t symbols = {0};
 	const dialect_t *dialect = &asm80_dialect;
@@ -189,6 +198,22 @@ main(int argc, char *argv[])
 		else if (!strcmp(argv[arg], "--dialect=mac")) { dialect = &mac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=rmac")) { dialect = &rmac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=com")) binary = 1;
+		else if (!strcmp(argv[arg], "--trace-blocks")) options.blocks = 1;
+		else if (!strcmp(argv[arg], "--list-80")) options.list80 = 1;
+		else if (!strcmp(argv[arg], "--list-86")) options.list86 = 1;
+		else if (!strcmp(argv[arg], "--directives")) directives = 1;
+		else if (!strcmp(argv[arg], "--short-jumps") || !strcmp(argv[arg], "--no-short-jumps")) {
+			configured = 1;
+			options.no_short = !strcmp(argv[arg], "--no-short-jumps");
+		}
+		else if (!strncmp(argv[arg], "--return-flags=", 15)) {
+			configured = 1;
+			const char *mode = argv[arg] + 15;
+			if (!strcmp(mode, "auto")) options.returns = return_auto;
+			else if (!strcmp(mode, "all")) options.returns = return_all;
+			else if (!strcmp(mode, "unused")) options.returns = return_unused;
+			else goto usage;
+		}
 		else if (!strcmp(argv[arg], "--opt-report")) {
 			target_program.report = report_decision;
 			target_program.report_context = &report;
@@ -212,6 +237,15 @@ main(int argc, char *argv[])
 			return 1;
 		}
 		target = &msdos_sequential_backend;
+	}
+	configured |= directives || options.blocks || options.list80 || options.list86;
+	if (configured && normalized) {
+		fputs("xlt88: translation controls and listings require native output\n", stderr);
+		return 1;
+	}
+	if (binary && directives) {
+		fputs("xlt88: --directives requires text input\n", stderr);
+		return 1;
 	}
 	if (normalized && target_program.report) {
 		fputs("xlt88: --opt-report requires native output\n", stderr);
@@ -290,6 +324,20 @@ main(int argc, char *argv[])
 			goto cleanup;
 		}
 	}
+	if (configured) {
+		controls = calloc(program.count + 1, sizeof(*controls));
+		if (!controls) goto cleanup;
+		controls[0] = options;
+		target_program.controls = controls;
+		if (!listing_controls(&program, controls, directives, dialect == &asm80_dialect,
+		    &blocks, &assembly, &listing, stderr)) goto cleanup;
+		if (listing && target_program.report) {
+			fputs("xlt88: listings and --opt-report require separate stdout runs\n", stderr);
+			goto cleanup;
+		}
+		if (blocks && !(target_program.trace = calloc(program.count ? program.count : 1,
+		    sizeof(*target_program.trace)))) goto cleanup;
+	}
 	if (!symbols_build(&program, &symbols, stderr)) goto cleanup;
 	if (state_in) {
 		state = fopen(state_in, "r");
@@ -302,6 +350,8 @@ main(int argc, char *argv[])
 		puts("record\tdecision\trule\testimated_bytes_saved\treason\topcode\tlabel\torigin");
 	if (!normalized && lower_named(&program, &symbols, target, &target_program, stderr))
 		goto cleanup;
+	if (assembly && !(target_program.offsets = calloc(target_program.count + 1,
+	    sizeof(*target_program.offsets)))) goto cleanup;
 	out = stage_output(output, &assembly_temp);
 	if (!out) { perror(output); goto cleanup; }
 	emitter.context = out;
@@ -309,7 +359,12 @@ main(int argc, char *argv[])
 		if (!emit_named_8080(&program, &symbols, out, stderr)) goto cleanup;
 	} else if (render) {
 		if (!render(&target_program, out, stderr)) goto cleanup;
-	} else if (!target_write(&target_program, &emitter)) goto cleanup;
+	} else if (!target_render(&target_program, &emitter, out)) goto cleanup;
+	if (listing && (!listing_write(&program, &symbols, &target_program, out, stdout) ||
+	    fflush(stdout) || ferror(stdout))) {
+		fputs("xlt88: cannot write listing\n", stderr);
+		goto cleanup;
+	}
 	if (fclose(out)) { out = NULL; perror(output); goto cleanup; }
 	out = NULL;
 	if (state_out) {
@@ -342,6 +397,9 @@ cleanup:
 	if (assembly_temp) { unlink(assembly_temp); free(assembly_temp); }
 	if (state_temp) { unlink(state_temp); free(state_temp); }
 	symbols_destroy(&symbols);
+	free(target_program.trace);
+	free(target_program.offsets);
+	free(controls);
 	target_destroy(&target_program);
 	source_destroy(&program);
 	return result;

@@ -362,7 +362,7 @@ asmfmt_render(const target_program_t *program, FILE *out, FILE *diagnostics, asm
 			free(ctx.names); return 0;
 		}
 	}
-	if (!target_write(program, &emitter)) ctx.failed = 1;
+	if (!target_render(program, &emitter, out)) ctx.failed = 1;
 	/* GENCMD sizes each group from initialized bytes in H86. Anchor the
 	 * end of DSEG even for an empty group or a trailing RB declaration. */
 	if (ctx.compact) fputs("\tdb 0\n", out);

@@ -1,5 +1,5 @@
 PROG =	xlt88
-OBJS = comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
+OBJS = listing.o comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
 	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o compact.o inldata.o
 PYTHON = python3
 
@@ -36,6 +36,7 @@ test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog te
 	./tests/osrecog
 	./tests/flags
 	./tests/fcbaddr
+	${PYTHON} tests/controls.py
 	${PYTHON} tests/shrink.py
 	${PYTHON} tests/textfmt.py
 	${PYTHON} tests/flagflow.py
@@ -163,7 +164,9 @@ mac.o: dialect.h expr.h
 tests/osrecog: tests/osrecog.c ${OBJS} osrecog.h
 	${CC} ${CFLAGS} -I. ${LDFLAGS} -o $@ tests/osrecog.c $(filter-out xlt88.o,${OBJS})
 
+listing.o xlt88.o: listing.h flags.h flow.h dialect.h symbols.h target.h emitter.h expr.h
 flags.o trans.o: flags.h
+flags.o listing.o xlt88.o trans.o target.o shrink.o asmfmt.o asm86.o drasm86.o masm.o regions.o compact.o inldata.o tests/flags tests/shrink: control.h
 flags.o flow.o farptr.o trans.o fcb.o fcbdef.o: dialect.h flow.h
 
 tests/flags: tests/flags.c flags.o flow.o flags.h flow.h

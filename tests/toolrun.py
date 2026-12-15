@@ -101,14 +101,16 @@ def runner(work, target):
             result = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
         assert result.returncode in codes, (args, result.stdout, result.stderr)
         return result.stdout
-    def build(name, text, flavor, dialect="asm80", patch=None, com_map=None, sequential=False, compact=False):
+    def build(name, text, flavor, dialect="asm80", patch=None, com_map=None, sequential=False, compact=False, options=()):
         # Never let a failed tool leave a previous executable looking successful.
         for extension in ('.obj','.exe','.com','.cmd','.h86'):
             (work/(name+extension)).unlink(missing_ok=True)
         source = work/(name+'.80')
         source.write_bytes(text) if isinstance(text, bytes) else source.write_text(text)
         suffix = '.a86' if flavor in ('asm86','drasm86') else '.asm'
-        options = ['--com-map='+str(com_map)] if com_map is not None else []
+        options = list(options)
+        if com_map is not None:
+            options.append('--com-map='+str(com_map))
         if sequential:
             options.append('--dos-sequential')
         if compact:

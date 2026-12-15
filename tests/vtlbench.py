@@ -32,13 +32,12 @@ with tempfile.TemporaryDirectory() as directory:
     # Pointer sites must come from the analyzer, not this benchmark.
     mapping = work/'recover.map'
     layout = mapping.read_text()
-    assert re.findall(r'^unknown .*$', layout, re.M) == [
-        'unknown 0406 0411', 'unknown 04b5 04cf', 'unknown 05e8 0885']
-    layout = re.sub(r'^unknown ', 'data ', layout, flags=re.M)
-    layout = layout.replace('data 05e8 0885', 'gap 05e8 0800\ndata 0800 0885')
+    assert re.findall(r'^data .*$', layout, re.M) == ['data 0406 0411', 'data 04b5 04cf']
+    assert re.findall(r'^unknown .*$', layout, re.M) == ['unknown 05e8 0885']
+    layout = layout.replace('unknown 05e8 0885', 'gap 05e8 0800\ndata 0800 0885')
     mapping.write_text(layout)
     report += ['COM input is assembled from unchanged source and round-trips byte-for-byte.',
-               'Its generated map is reviewed for three data ranges and the fixed 0800h layout; pointer candidates are automatic.', '']
+               'Discovery locates the decimal table and both messages. Only the 0800h padding/storage boundary needs a map edit.', '']
     (work/'baseline.a86').write_bytes(reference.read_bytes())
     log = command([assembler,'baseline.a86'])
     assert b'NUMBER OF ERRORS:   0' in log and b'ERROR NO:' not in log, log

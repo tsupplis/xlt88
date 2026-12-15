@@ -1,7 +1,13 @@
 #ifndef flags_h
 #define flags_h
 
-#include "dialect.h"
+#include "control.h"
+#include "flow.h"
+
+typedef struct live_record {
+	flow_node_t node;
+	unsigned short use, kill, before, after;
+} live_record_t;
 
 enum {
 	flag_carry = 1, flag_auxiliary = 2, flag_zero = 4,
@@ -22,6 +28,10 @@ int live_plan(const source_program_t *, unsigned short **);
  * satisfied on every incoming path in the caller's per-record array. */
 int register_plan(const source_program_t *, unsigned short **after,
     unsigned short **entry, unsigned char *redundant);
+/* Optional controls use 1-based ordinals. If supplied, trace has one
+ * slot per record, in the same order as the live-after array. */
+int register_analysis(const source_program_t *, unsigned short **after,
+    unsigned short **entry, unsigned char *redundant, const control_t *, live_record_t *trace);
 /* Only register copies may disappear. Memory accesses remain observable. */
 int unused_copy(const statement_t *, unsigned live);
 

@@ -171,7 +171,10 @@ place(source_program_t *program)
 	 * and preserve each section's order across repeated section switches. */
 	for (int group = 0; group <= 2; ++group)
 		for (size_t i = 0; i < program->count; ++i)
-			if (i != end && sections[i] == group) ordered[used++] = program->records[i];
+			if (i != end && sections[i] == group) {
+				ordered[used] = program->records[i];
+				ordered[used++].expanded = i + 1;
+			}
 	if (end < program->count) ordered[used++] = program->records[end];
 	for (size_t i = 0; i < used; ++i) ordered[i].line = i + 1;
 	free(program->records);

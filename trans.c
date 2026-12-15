@@ -2177,7 +2177,8 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	}
 	view.bindings = bindings;
 	ctx->source = program = &view;
-	if (!redundant || !register_plan(program, &live, &entry, redundant)) {
+	if (!redundant || !register_analysis(program, &live, &entry, redundant,
+	    target->controls, target->trace)) {
 		diagnose(ctx, "cannot allocate flag analysis", "");
 		goto cleanup;
 	}
@@ -2221,10 +2222,10 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	for (size_t position = 0; position <= regions.count; ++position) {
 		if (target->compact && position == regions.code_count) {
 			if (ctx->inverted_ac) repair_ac(ctx, 1);
+			target->source_line = 0;
 			emit(ctx->out, output_data_segment, NULL, no_operand, no_operand);
 			/* Keep service storage before user data. Programs often
 			 * use the end of their final DS as a free-memory pointer. */
-			target->source_line = 0;
 			for (size_t j = 0; j < program->count; ++j)
 				if (regions.sites[j].service)
 					backend->split_service(ctx->out, regions.sites[j].service, j + 1, 1);

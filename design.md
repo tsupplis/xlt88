@@ -79,7 +79,7 @@ flow.h distinguishes a call continuation from a resolved return destination.
 Labels do not terminate fall-through; data, unknown syntax and indirect jumps
 are barriers. Return destinations remain unknown until stack/entry ownership
 is proved. flags.c tracks A, B, C, D, E, H and L independently alongside
-the five flags. A missing live bit proves replacement before use on every
+the five flags. Under the default policy a missing live bit proves replacement before use on every
 successor. Direct calls require values read by the callee and those passed
 through to the continuation. Summaries compose through eight nested calls,
 conditional returns and direct tail branches. Each suffix tracks the number
@@ -134,6 +134,20 @@ The CLI optionally supplies a borrowed optimization observer on the target
 program. The builder copies each source ordinal into its target events,
 so shortening decisions can be mapped back to the expanded source. Only
 the CLI formats reports. The observer never selects a rewrite.
+
+The [translation controls](README.md#translation-controls-and-listings)
+are a separate, optional per-record plan. Directive scope follows expanded
+source order, even when RMAC groups sections. The jump policy guards both
+branch folding and LOOP formation. Return policy affects the taken edge
+in both call summaries and backward analysis. `unused` is a caller promise
+that permits dropping flag repairs even at an unknown return destination.
+Conditional returns still require the tested flag and all values needed
+on fall-through.
+
+Block traces use the bound flow graph. Use and kill describe local analysis
+effects. The live masks include call summaries and copy elimination.
+Assembly listings read the staged output using event offsets recorded before
+CRLF conversion. This preserves the emitter's spelling and line numbering.
 
 After a byte subtraction, comparison or decrement, native AF can represent
 the inverse of source AC along a single fall-through path. A conditional

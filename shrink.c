@@ -164,8 +164,7 @@ clear_event(output_t *event)
 		free((void *)event->operands[i].text);
 		expr_destroy(event->operands[i].expression);
 	}
-	memset(event, 0, sizeof(*event));
-	event->kind = output_line_end;
+	*event = (output_t){ .kind = output_line_end, .source_line = event->source_line };
 }
 
 static int
@@ -344,6 +343,12 @@ coalesce_flags(target_program_t *program)
  * The original JNZ is emitted as JZ skip / JMP target / skip. Measure
  * the replacement at DEC, including the two bytes of LOOP itself. */
 static int
+disabled(const target_program_t *program, const output_t *event)
+{
+	return program->controls && program->controls[event->source_line].no_short;
+}
+
+static int
 counted_loops(target_program_t *program)
 {
 	for (size_t i = 0; i < program->count; ++i) {
@@ -356,6 +361,11 @@ counted_loops(target_program_t *program)
 		    !is_instruction(&program->events[jump], "jmp") ||
 		    !matches(&program->events[test], &program->events[label])) {
 			target_note(program, dec->source_line, "loop", 0, 0, "no adjacent JNZ");
+			continue;
+		}
+		if (disabled(program, dec) || disabled(program, &program->events[test]) ||
+		    disabled(program, &program->events[jump])) {
+			target_note(program, dec->source_line, "loop", 0, 0, "disabled by jump control");
 			continue;
 		}
 		const char *problem = range_problem(program, i, &program->events[jump]);
@@ -386,6 +396,7 @@ shorten_branches(target_program_t *program)
 		output_t *branch = &program->events[i];
 		int code = condition(branch);
 		size_t jump, label;
+		if (disabled(program, branch)) continue;
 		if (code < 0) {
 			if (!branch->short_branch && is_instruction(branch, "jmp") && fits(program, i, branch)) {
 				target_note(program, branch->source_line, "short-jmp", 1, 1, "target fits rel8");
@@ -395,7 +406,8 @@ shorten_branches(target_program_t *program)
 		}
 		jump = next(program, i);
 		label = jump < program->count ? next(program, jump) : program->count;
-		if (label < program->count && program->events[jump].kind == output_instruction &&
+		if (label < program->count && !disabled(program, &program->events[jump]) &&
+		    program->events[jump].kind == output_instruction &&
 		    !strcmp(program->events[jump].text, "jmp") && matches(branch, &program->events[label]) &&
 		    fits(program, i, &program->events[jump])) {
 			output_t *transfer = &program->events[jump];
@@ -411,8 +423,7 @@ shorten_branches(target_program_t *program)
 			}
 			free((void *)transfer->text);
 			int saved = transfer->short_branch ? 2 : 3;
-			memset(transfer, 0, sizeof(*transfer));
-			transfer->kind = output_line_end;
+			*transfer = (output_t){ .kind = output_line_end, .source_line = transfer->source_line };
 			target_note(program, branch->source_line, "fold-jump", 1, saved, "conditional target fits rel8");
 			branch->short_branch = changed = 1;
 		} else if (!branch->short_branch && fits(program, i, branch)) {
@@ -439,7 +450,8 @@ target_shrink(target_program_t *program)
 		for (size_t i = 0; i < program->count; ++i) {
 			const output_t *event = &program->events[i];
 			if (event->short_branch || (condition(event) < 0 && !is_instruction(event, "jmp"))) continue;
-			const char *problem = range_problem(program, i, event);
+			const char *problem = disabled(program, event) ? "disabled by jump control" :
+			    range_problem(program, i, event);
 			if (problem) target_note(program, event->source_line, "short-jmp", 0, 0, problem);
 		}
 	}

@@ -88,12 +88,19 @@ target_builder(target_program_t *program)
 int
 target_write(const target_program_t *program, const emitter_t *emitter)
 {
-	size_t i;
+	return target_render(program, emitter, NULL);
+}
 
-	if (program->failed)
-		return 0;
-	for (i = 0; i < program->count; ++i)
+int
+target_render(const target_program_t *program, const emitter_t *emitter, FILE *stream)
+{
+	if (program->failed) return 0;
+	for (size_t i = 0; i <= program->count; ++i) {
+		if (program->offsets && stream && (program->offsets[i] = ftell(stream)) < 0)
+			return 0;
+		if (i == program->count) break;
 		emitter->write(emitter->context, &program->events[i]);
+	}
 	return 1;
 }
 

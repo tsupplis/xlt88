@@ -12,6 +12,14 @@ typedef struct com_hint {
 void com_hint_init(com_hint_t *);
 int com_hint_step(com_hint_t *, const unsigned char *);
 int com_hint_read(com_hint_t *, const unsigned char *, const unsigned char *, unsigned, unsigned);
-int com_ptr_used(const unsigned char *, const unsigned char *, const unsigned char *, unsigned, unsigned);
+/* Only an unadjusted value can identify an exact entry or message.
+ * The consuming instruction is returned for discovery diagnostics. */
+enum com_use { com_none, com_address, com_jump, com_message, com_memory };
+int com_ptr_used(const unsigned char *, const unsigned char *, const unsigned char *,
+    unsigned end, unsigned site, unsigned *consumer);
+int com_word_used(const unsigned char *, const unsigned char *, const unsigned char *,
+    unsigned end, unsigned site, unsigned *consumer);
+unsigned com_scan_end(const unsigned char *, const unsigned char *, const unsigned char *,
+    unsigned end, unsigned site);
 
 #endif

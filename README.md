@@ -104,6 +104,42 @@ does not predict the difference from a previous build, an assembler's
 final layout or a change in execution time. Check the exit status before
 using a report. Failed translations can produce partial output on stdout.
 
+### Translation controls and listings
+
+```sh
+./xlt88 --trace-blocks --list-80 --list-86 examples/hello.asm hello.asm > hello.lst
+```
+
+These options apply to native output. Listings go to stdout. Run
+`--opt-report` separately to keep its tabular format intact.
+
+| Option | Inline | Effect |
+| --- | --- | --- |
+| `--trace-blocks` | `B` / `NOB` | Show basic blocks, predecessors, successors and register and flag liveness. |
+| `--list-80` | `80` / `NO80` | Show expanded source, original 8080 addresses and source locations. |
+| `--list-86` | `86` / `NO86` | Show numbered assembly lines from the selected emitter. |
+| `--short-jumps` / `--no-short-jumps` | `J` / `NOJ` | Enable or disable jump shortening and conversion to LOOP. The default is on. Assemblers may still shorten jumps. |
+| `--return-flags=mode` | `R` / `NOR` | `auto` infers caller needs by default. `all` keeps every flag live on return. `R` selects `unused` and `NOR` restores `auto`. |
+
+**Use `unused` only when every affected caller ignores the returned flags.**
+An incorrect assumption can change program behavior. The translator warns
+when enabled. A conditional return still tests its condition and respects
+flags needed on the fall-through path.
+
+Enable `--directives` to apply standalone lines such as `;[B NOJ]` and
+`;[NOB J]` to the following source in expansion order. ASM80 also accepts
+column-one `[B NOJ]` lines. Directives stay in effect until changed, including
+across includes and macro expansions. Without this option, comment lines
+have no effect.
+
+In the listing, column two identifies the expanded record. A block row gives its
+first and last records. Edges refer to record numbers. A call's `next` is
+its continuation and `?` marks an unresolved local target. Live rows show
+the analysis use and kill masks and the values needed before and after each
+record. Assembly rows give the output line number in column three. Record
+zero covers generated setup and footer lines. A fused instruction can
+represent several source records.
+
 ## Intermediate ASM80 (CP/M ASM)
 
 `--emit=asm80` emits normalized CP/M ASM source before CPU/OS lowering, with macro
@@ -129,19 +165,22 @@ plus the analysis map. Automatic COM recovery is **experimental**.
 Unreviewed recovery can be emitted only as ASM80 for inspection (exit **2**);
 Native emission is blocked (exit **1**) until a reviewed map is supplied.
 Exit 0 means reviewed-map/text translation succeeded; 1 means an error.
-Reviewed VTL-2 COM input now matches source-input execution on both targets and
-all four emitters. Complex COM files still need substantial review. See [COM limitations](com.md).
+Discovery follows register copies, stack saves and direct pointer spills.
+It can identify indirect entries, BDOS print strings and delimiter-based
+tables. HELLO runs with its generated map unchanged. VTL-2 needs one map
+edit to separate padding from storage. Both run on both targets with all
+four emitters. See [COM results and limits](com.md#com-regression-examples).
 
 ## xlt88 versus XLT86
 
-XLT86 offers more optimization and segment controls. xlt88 is
+XLT86 offers more segment controls. xlt88 is
 stronger in integrated macro reading, DOS targeting and assembler choice.
 “Not provided” is different from “implemented but not yet usable”.
 
 | Area | XLT86 | xlt88 | Advantage / consequence |
 | --- | --- | --- | --- |
 | Optimization analysis | Global register/flag liveness | Byte-register and flag liveness, bounded direct-call summaries, branch shortening and targeted OS/FCB analyses | **XLT86: smaller instruction streams in the three measured cases**; semantic and speed superiority are not established |
-| Optimization controls and inspection | Block traces and return-flag assumptions | `--opt-report` lists decisions, reasons and local byte estimates | xlt88 explains generated code. XLT86 also offers return-contract controls |
+| Optimization controls and inspection | Block traces, listings, jump and return-flag controls | [Equivalent controls](#translation-controls-and-listings) plus `--opt-report` | Both support scoped directives. xlt88 also explains rewrites and estimates byte savings |
 | Memory models | Overlapping 8080 model, compact model and segment controls | Flat by default. CP/M-86 ASM86 can split explicit RMAC sections or infer code and data | Both support compact layouts. **XLT86** offers more segment controls |
 | Macro programs | Requires externally expanded macro/repeat source | Built-in M80/MAC/RMAC expansion within documented subsets | **xlt88**: fewer preparation steps; unsupported dialect semantics must fail |
 | DOS targeting | No DOS backend documented | 27/39 source BDOS functions mapped to DOS, including directory names and first-extent counts | **xlt88**: a capability XLT86 does not provide; incomplete coverage remains |
@@ -150,7 +189,8 @@ stronger in integrated macro reading, DOS targeting and assembler choice.
 | COM binaries | No binary-input reader documented | Automatic draft map/listing, then reviewed-map translation; difficult binaries remain unresolved | **xlt88 has a facility, not a closed solution**; native output requires a reviewed map |
 | CP/M-86 correctness | Native translation, with manual patches needed in two supplied ports | 39/39 documented lowerings, with native-structure/segment and application assumptions still requiring review | **No demonstrated general winner**; function counts do not prove semantic equivalence |
 | CPU correctness | Reference application behavior available | Extensive instruction/flag regression, with an identified emulator dependency | **No demonstrated winner** without running the same CPU suite against both |
-| Application readiness | Working VTL-2 directly; working WASH15/DISK7 after patches | VTL-2 passes both targets/four assemblers; WASH has port boundaries; DISK7 matches browsing and copy checks with automatic ES reads | **Tested scenario parity**, with manual port boundaries remaining |
+| Flat CP/M-86 applications | VTL-2 runs directly. WASH15 and DISK7 need manual patches | All three pass the reference scenarios. DISK7 infers five ES reads | Matching results on the tested scenarios |
+| Compact CP/M-86 applications | Compact output generated for all three. Execution unverified | Unchanged VTL-2, WASH15 and DISK7 sources pass the [compact tests](design.md#compact-memory-model), including a cross-drive copy | Only xlt88 has verified compact execution in this comparison |
 
 XLT86 capabilities above come from its [1981 User's Guide](https://bitsavers.trailing-edge.com/pdf/digitalResearch/cpm/XLT86_Users_Guide_Sep81.pdf),
 sections 1–3; xlt88 claims come from current code and recorded tests. “Not
@@ -239,7 +279,11 @@ through `cpm_xlt86` (`XLT86` overrides the wrapper path).
 Normalized-source and application comparisons also call `cpm_asm80` and
 `cpm_xlt86`. See tests/toolrun.py for overrides. `make corpus` inventories
 examples. `make vtlbench` compares VTL-2. To save a report, run
-`python3 tests/vtlbench.py vtlbench.md`. Keep repository Markdown within 800 lines total.
+`python3 tests/vtlbench.py vtlbench.md`.
+
+All 72 test commands passed in the December 2026 regression. The run included
+[151,936 checks](status.md#evidence-and-dependency) across the PCE CPU matrix
+(81,536) and the separate arithmetic suite (70,400).
 
 `python3 tests/cpufinal.py --quick` checks 64 RLC cases on each build.
 Omit `--quick` for the CPU matrix. Both commands and `make test` default to

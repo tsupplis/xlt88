@@ -14,7 +14,7 @@ CLOSED applies to the documented contract; reopen for defects or agreed scope.
 | Labels / EQU naming state | CLOSED for unchanged source; labels.md |
 | CP/M-86 native BDOS lowerings | CLOSED, 39/39 entries; api.md lists runtime/port exceptions |
 | DOS BDOS mapping | PARTIAL, 27/39 including names and first-extent counts. Broader FCB semantics remain |
-| COM input | PARTIAL: VTL-2 reviewed COM/source execution matches all eight combinations; automatic native recovery remains open |
+| COM input | PARTIAL. [HELLO, TST8080 and VTL-2](com.md#com-regression-examples) reassemble byte for byte. HELLO needs no map edits. VTL-2 needs one layout edit. Native output still requires map review. |
 | State rebinding / assembler-map import | DEFERRED |
 | REL linking / CMD allocation policy | DEFERRED |
 
@@ -70,6 +70,7 @@ passed the tested transcript and file comparisons.
 | Counted loops and byte loads | Eligible BC and literal B/C loops use LOOP with a range check. LDAX uses LODSB for DS reads and retains explicit far reads. |
 | Redundant register transfers | Dead copies, equal registers at joins and through proved calls, direct byte loads and stores when A is dead. |
 | Optimization diagnostics | Native `--opt-report` lists decisions with reasons and estimated byte savings. Reported and ordinary output match across all eight test builds. |
+| [Translation controls](README.md#translation-controls-and-listings) | Block traces, source and assembly listings, jump shortening and return-flag policies. Scoped directives are opt-in. Tests cover all four readers for text input and all eight native builds. |
 | Deferred auxiliary carry | Eligible loop exits and returns defer correction. DAA can test inverted AF directly. Forward calls can share a correction before the ordinary entry. TST8080 drops from 2566 to 2206 instruction bytes on CP/M-86 ASM86. |
 | PSW transfers | Direct copies from AH, carry-only restores and shared full PSW returns preserve stack order. Mixed restore requirements and differing pop orders tested on all eight builds. |
 | Word sequences | Direct DE loads and operations between exchanges preserve live registers and flags. DAD merges carry before restoring the flag byte. |

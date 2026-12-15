@@ -6,7 +6,7 @@ from itertools import product
 from pathlib import Path
 import subprocess
 import tempfile
-from toolrun import exe, runner
+from toolrun import exe, runner, root, hex_image
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -52,6 +52,146 @@ with tempfile.TemporaryDirectory() as directory:
         assert result.returncode == 1 and message in result.stderr, result
         assert output.read_text() == 'preserve'
 
+    def discover(name, data):
+        source.write_bytes(data)
+        listing = work/(name+'.asm')
+        result = subprocess.run([str(exe), '--dialect=com', '--emit=asm80', source, listing],
+                                capture_output=True, timeout=5)
+        assert result.returncode == 2, result.stderr
+        return listing.with_suffix('.map').read_text(), listing.read_bytes()
+
+    # Each helper sends the address in the slot to an indirect transfer.
+    # Moving that address through another register or the stack must still
+    # produce a relocatable DW, including when native instructions expand.
+    payload = bytes.fromhex('1e4b0e02cd0500c30000')
+    indirects = []
+    for name, prefix in (
+        ('savedword', '2a1001ebe5d5e1d1e9'),
+        ('copyword', '2a1001444d6069e9'),
+        ('stackword', '2a1001e5c9'),
+        ('byteword', '2110015e2356ebe9'),
+    ):
+        data = bytes.fromhex(prefix).ljust(16, b'\x00') + bytes.fromhex('1201') + payload
+        layout, listing = discover(name, data)
+        assert 'word 0110 0112' in layout and 'code 0112 011c' in layout, (name, layout)
+        assert b'dw\tl0112' in listing and b'PCHL destination unknown' not in listing
+        if name == 'byteword':
+            assert 'ptr 0100' in layout
+        indirects.append((data, layout.replace('unknown ', 'data ')))
+
+    for name, prefix in (
+        ('replaceh', '2a10012600e9'),
+        ('shifted', '2a100123e9'),
+        ('reset', '2a1001e5310080c9'),
+        ('swapped', '21100156235eebe9'),
+        ('sameint', '2a100101120109c9'),
+        ('clobber', '2a1001cd0500e9'),
+        ('badword', '2a1001e9'),
+    ):
+        dest = '0101' if name == 'badword' else '1201'
+        data = bytes.fromhex(prefix).ljust(16, b'\x00') + bytes.fromhex(dest) + payload
+        layout, _ = discover(name, data)
+        assert 'word 0110' not in layout and 'code 0112' not in layout, (name, layout)
+
+    # A pointer can be spilled, overwritten or reloaded from a different slot.
+    for name, middle, used in (
+        ('reload', '210000', True),
+        ('partial', '321501', False),
+        ('overlap2', '210000221301', False),
+        ('destroy', '0200', False),
+        ('callout', 'cd0500', False),
+    ):
+        data = bytes.fromhex('111601eb221401'+middle+'2a1401e9').ljust(22, b'\x00') + payload
+        layout, _ = discover(name, data)
+        assert ('ptr 0100' in layout) == used, (name, layout)
+        assert ('code 0116 0120' in layout) == used, (name, layout)
+        if used:
+            indirects.append((data, layout.replace('unknown ', 'data ')))
+
+    # MOV M,A uses the original HL even though it also invalidates the spill.
+    layout, _ = discover('writes', bytes.fromhex('111601eb22140177002a1401e9').ljust(22, b'\0') + payload)
+    assert 'ptr 0100' in layout and 'code 0116' not in layout
+
+    # A writable message slot is not a jump vector. The initial text and
+    # replacement are both data, even when their ASCII bytes decode as code.
+    msg_image = bytes.fromhex('2115012210012a1001eb0e09cd0500c91201') + b'HI$AB$'
+    layout, _ = discover('msgslot', msg_image)
+    assert 'word 0110 0112' in layout and 'data 0112 0118' in layout, layout
+    assert 'ptr 0100' in layout and 'pointer at 0110 is writable' in layout
+    msg_map = layout
+    pair = bytes.fromhex('2110015e23560e09cd0500c9').ljust(16, b'\0') + b'\x12\x01HI$'
+    layout, _ = discover('msgword', pair)
+    assert 'word 0110 0112' in layout and 'data 0112 0115' in layout, layout
+    # An additional byte reference into a proposed word needs a map edit.
+    clash = bytes.fromhex('3a11012a1001e9').ljust(16, b'\0') + b'\x12\x01\xc9'
+    layout, listing = discover('clash', clash)
+    assert 'word 0110' not in layout and 'high byte' in layout and b'l0111:' in listing
+    # A dereferenced data pointer should relocate without forcing a decode.
+    loaded = bytes.fromhex('2a05017ec90701dd')
+    layout, listing = discover('loaded', loaded)
+    assert 'word 0105 0107' in layout and b'dw\tl0107' in listing and 'code 0107' not in layout
+
+    # Reading through a slot first must not mask a later dispatch. HL
+    # still names the current entry after PCHL, including at a second jump.
+    layout, _ = discover('alsojump', bytes.fromhex('2a0a017e2a0a01e900000c01c9'))
+    assert 'code 010c 010d' in layout, layout
+    layout, _ = discover('follow', bytes.fromhex('2a0401e9060101050009e9c9'))
+    assert 'code 0106 010c' in layout, layout
+
+    # String inference stops at the actual delimiter, leaving the suffix
+    # unknown. Unterminated bytes, wrong selectors and code are not text.
+    for name, body, text, found in (
+        ('print', '110b010e09cd0500c30000', b'OK$xx', True),
+        ('unterm', '110b010e09cd0500c30000', b'OKxxx', False),
+        ('char', '110b010e02cd0500c30000', b'OK$xx', False),
+        ('nostart', '110b010e09cd0500c30b01', b'OK$xx', False),
+        ('through', '210b01cd1001c300000000', b'OK$xx'+bytes.fromhex('eb0e09c30500'), True),
+    ):
+        layout, _ = discover(name, bytes.fromhex(body)+text)
+        assert ('data 010b 010e' in layout) == found, (name, layout)
+        if found:
+            assert 'unknown 010e 0110' in layout
+
+    # A read loop consuming a sentinel is evidence. A lone read or the
+    # same bytes with an unrelated back edge must leave the range unknown.
+    for name, ops, found in (
+        ('scan', '7e23fe7ec20301c9', True),
+        ('once', '7e23fe7ec9', False),
+        ('wrong', '7e23fe7ec20601c9', False),
+        ('missing', '7e23fe7fc20301c9', False),
+    ):
+        data = bytes.fromhex('211001'+ops).ljust(16, b'\0') + b'abc~?'
+        layout, _ = discover(name, data)
+        assert ('data 0110 0114' in layout) == found, (name, layout)
+
+    # A character output loop compares the same byte after restoring HL.
+    # An E overwrite or another BDOS service invalidates that connection.
+    print_loop = '5ee50e02cd0500e1237bfe0ac20301c30000'
+    for name, body, found in (('echo', print_loop, True),
+                              ('clobe', print_loop.replace('237b', '231c7b'), False),
+                              ('read', print_loop.replace('0e02', '0e01'), False)):
+        data = bytes.fromhex('212001'+body).ljust(32, b'\0') + b'line\n?'
+        layout, _ = discover(name, data)
+        assert ('data 0120 0125' in layout) == found, (name, layout)
+
+    # Use the actual CP/M assembler for both original and draft. Keep
+    # exact unknown ranges and byte-for-byte reconstruction independent.
+    command, _, _ = runner(work, 'cpm86')
+    for name, unknown in (('hello', []), ('tst8080', ['unknown 06bd 06bf'])):
+        raw = (root/'examples'/(name+'.asm')).read_bytes()
+        (work/'example.asm').write_bytes(raw.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n') + b'\x1a')
+        command([os.environ.get('ASM80', 'cpm_asm80'), 'example'])
+        image = hex_image(work/'example.hex')
+        layout, _ = discover(name, image)
+        assert re.findall(r'^unknown .*$', layout, re.M) == unknown, layout
+        command([os.environ.get('ASM80', 'cpm_asm80'), name])
+        assert hex_image(work/(name+'.hex')) == image
+        if name == 'hello':
+            assert 'data 0115 0133' in layout and 'ptr 0100' in layout
+            hello, hello_map = image, layout
+        else:
+            assert 'data 0103 014b' in layout and 'data 017a 01b2' in layout
+
     # Discovery uses the normal selected emitter; no companion assembly file.
     source.write_bytes(binary)
     draft = work/'draft.asm'
@@ -60,12 +200,15 @@ with tempfile.TemporaryDirectory() as directory:
     assert not list(work.glob("*.80"))
     draft_map, review = work/'draft.map', draft
     assert 'code 0100 010b' in draft_map.read_text()
-    assert 'unknown 010b 0112' in draft_map.read_text()
+    assert 'data 010b 0112' in draft_map.read_text()
     assert b'; XLT88 TODO:' in review.read_bytes() and b'LXI used as address' in review.read_bytes()
     assert review.read_bytes().endswith(b'\r\n\x1a')
     before = draft_map.read_bytes(), review.read_bytes()
     result = subprocess.run([str(exe), '--dialect=com', '--emit=asm80', str(source), str(draft)], capture_output=True)
     assert result.returncode == 1 and before == (draft_map.read_bytes(), review.read_bytes())
+    # Force an unresolved range to exercise reviewed-map rejection even
+    # though the complete function 9 string is now inferred.
+    draft_map.write_text(draft_map.read_text().replace('data 010b', 'unknown 010b'))
     result = subprocess.run([str(exe), '--dialect=com', '--com-map='+str(draft_map), str(source), str(draft)], capture_output=True)
     assert result.returncode == 1 and b'unresolved unknown' in result.stderr
     # Refining the generated map is sufficient to enter the normal pipeline.
@@ -350,6 +493,16 @@ with tempfile.TemporaryDirectory() as directory:
 
     for target, flavor in product(('msdos', 'cpm86'), ('nasm', 'asm86', 'masm3', 'drasm86')):
         _, build, execute = runner(work, target)
+        for trial, layout in indirects:
+            mapping.write_text(layout)
+            build('dispatch', trial, flavor, dialect='com', com_map=mapping)
+            assert execute('dispatch', timeout=5).strip() == b'K', (target, flavor, layout)
+        mapping.write_text(hello_map)
+        build('hello86', hello, flavor, dialect='com', com_map=mapping)
+        assert execute('hello86', timeout=5).strip() == b'Hello, world from Assembler!'
+        mapping.write_text(msg_map)
+        build('newmsg', msg_image, flavor, dialect='com', com_map=mapping)
+        assert execute('newmsg', timeout=5).strip() == b'AB'
         mapping.write_text(inline_map)
         build('inline', inline, flavor, dialect='com', com_map=mapping)
         assert execute('inline').rstrip(b'\r\n') == b'K', (target, flavor)

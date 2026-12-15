@@ -142,7 +142,7 @@ tested_flag(const char *op)
  * converge conservatively, without assuming they terminate. */
 static void
 call_summaries(const source_program_t *source, const flow_graph_t *graph,
-    call_summary_t *summary, const effects_t *steps)
+    call_summary_t *summary, const effects_t *steps, const control_t *controls)
 {
 	/* Saturate recursive call chains instead of assuming they return. */
 	enum { max_depth = 8, max_words = 32 };
@@ -157,7 +157,13 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
 			const char *op = stmt->opcode;
 			call_summary_t value = {0};
 			unsigned use = steps[i].use, kill = steps[i].kill;
-			if (node->kind == flow_return) value = (call_summary_t){1, 0, live_all, 0, 0};
+			if (node->kind == flow_return) {
+				enum return_flags policy = controls ? controls[i+1].returns : return_auto;
+				/* The taken edge can consume incoming flags even if the
+				 * caller would otherwise overwrite them immediately. */
+				value = (call_summary_t){1, policy == return_all ? flag_all : 0,
+				    policy == return_unused ? live_all & ~flag_all : live_all, 0, 0};
+			}
 			else if (node->kind == flow_branch && node->target >= 0) value = summary[node->target];
 			else if (node->kind == flow_next && node->next >= 0) {
 				value = summary[node->next];
@@ -380,6 +386,13 @@ int
 register_plan(const source_program_t *source, unsigned short **after,
     unsigned short **entry, unsigned char *redundant)
 {
+	return register_analysis(source, after, entry, redundant, NULL, NULL);
+}
+
+int
+register_analysis(const source_program_t *source, unsigned short **after,
+    unsigned short **entry, unsigned char *redundant, const control_t *controls, live_record_t *trace)
+{
 	size_t count = source->count;
 	unsigned short *before = calloc(count ? count : 1, sizeof(*before));
 	unsigned short *result = calloc(count ? count : 1, sizeof(*result));
@@ -406,7 +419,7 @@ register_plan(const source_program_t *source, unsigned short **after,
 		if (graph.nodes[i].kind == flow_next)
 			steps[i] = effects(&source->records[i].statement);
 	}
-	call_summaries(source, &graph, summary, steps);
+	call_summaries(source, &graph, summary, steps, controls);
 	if (redundant) {
 		memset(redundant, 0, count);
 		int copies = paths ? copy_plan(source, &graph, steps, summary, redundant) : 0;
@@ -421,7 +434,7 @@ register_plan(const source_program_t *source, unsigned short **after,
 		}
 		/* Removing a write can make the old destination live, including
 		 * across calls. Recompute the summaries before removing dead copies. */
-		if (copies) call_summaries(source, &graph, summary, steps);
+		if (copies) call_summaries(source, &graph, summary, steps, controls);
 	}
 	/* Start conservatively live. A value becomes dead only once every
 	 * successor proves it overwritten before observation; loops converge. */
@@ -438,8 +451,11 @@ register_plan(const source_program_t *source, unsigned short **after,
 				unsigned short taken = node->target >= 0 ? before[node->target] : live_all;
 				live = !strcmp(op, "jmp") ? taken : live | taken;
 			}
-			if (paths && node->kind == flow_return) {
-				unsigned returned = paths[i].need;
+			if (node->kind == flow_return) {
+				unsigned returned = paths ? paths[i].need : live_all;
+				/* An override applies only to the taken edge. */
+				if (controls && controls[i+1].returns == return_all) returned |= flag_all;
+				if (controls && controls[i+1].returns == return_unused) returned &= ~flag_all;
 				live = node->conditional ? live | returned : returned;
 			}
 			result[i] = live;
@@ -459,12 +475,21 @@ register_plan(const source_program_t *source, unsigned short **after,
 				if (!unused_copy(stmt, live))
 					live = steps[i].use | (live & ~steps[i].kill);
 			}
-			else if (!is_branch && !(paths && node->kind == flow_return)) live = live_all;
+			else if (!is_branch && node->kind != flow_return) live = live_all;
 			if ((is_branch || node->kind == flow_call || node->kind == flow_return) && node->conditional)
 				live |= tested_flag(op);
 			if (before[i] != live) { before[i] = live; changed = 1; }
 		}
 	} while (changed);
+	if (trace) for (size_t i = 0; i < count; ++i) {
+		flow_node_t node = graph.nodes[i];
+		const statement_t *stmt = &source->records[i].statement;
+		effects_t e = node.kind == flow_next ? effects(stmt) : (effects_t){0};
+		if ((node.kind == flow_return || node.kind == flow_branch || node.kind == flow_call) &&
+		    node.conditional) e.use |= tested_flag(stmt->opcode);
+		if (!strcmp(stmt->opcode, "pchl")) e.use |= reg_hl;
+		trace[i] = (live_record_t){node, e.use, e.kill, before[i], result[i]};
+	}
 	free(paths);
 	free(steps);
 	if (entry) *entry = before;
