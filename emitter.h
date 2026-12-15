@@ -17,6 +17,8 @@ typedef struct operand {
 	expr_t *expression;
 	unsigned long source_line;
 	int use_es; /* Register-indirect memory through ES. */
+	int save_only; /* PUSH preserves the register for a matching POP.
+	                * The enclosed service does not read its entry value. */
 } operand_t;
 
 /* output_alignment takes the boundary and an optional fill byte (default zero). */

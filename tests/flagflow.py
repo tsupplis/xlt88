@@ -3,6 +3,58 @@ from pathlib import Path
 import tempfile
 from toolrun import runner
 source = ''' org 100h
+ lxi h,100h
+ lxi d,101h
+ mov c,l
+ mov b,h
+ mov a,c
+ sub e
+ mov c,a
+ mov a,b
+ sbb d
+ mov b,a
+ jnc wordfail
+ cpi 0ffh
+ jnz failed
+ mov a,c
+ ana b
+ cpi 0ffh
+ jnz failed
+ mvi l,0ffh
+ mov a,l
+ add e
+ mov l,a
+ mov a,h
+ adc d
+ mov h,a
+ jc wordfail
+ cpi 3
+ jnz failed
+ mov a,l
+ cpi 0
+ jnz failed
+ lxi d,1000h
+ lxi h,100h
+ call cmpfull
+ push psw
+ pop b
+ mov a,b
+ cpi 10h
+ jnz failed
+ mov a,c
+ cpi 6
+ jnz failed
+ lxi d,1200h
+ lxi h,1201h
+ call cmpfull
+ push psw
+ pop b
+ mov a,b
+ cpi 0
+ jnz failed
+ mov a,c
+ cpi 87h
+ jnz failed
  lxi h,55d7h
  push h
  pop psw
@@ -171,6 +223,9 @@ observe: push psw
  mvi c,9
  call 5
  jmp 0
+; Only carry matters on the word arithmetic failure edges. Discard
+; the remaining flags before BDOS without changing the other paths.
+wordfail: xra a
 failed: lxi d,bad
  mvi c,9
  call 5
@@ -199,6 +254,12 @@ dispatch: lhld vector
  ret
 indirect: sui 1
  ret
+cmpfull: mov a,d
+ cmp h
+ rnz
+ mov a,e
+ cmp l
+ ret
 vector: dw indirect
 good: db 'FLAGS OK$'
 bad: db 'FLAGS FAILED$'
@@ -207,6 +268,44 @@ bad: db 'FLAGS FAILED$'
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     _, build, _ = runner(work, 'cpm86')
+    def emitted(body):
+        build('words', ' org 100h\n' + body + '\n end\n', 'nasm')
+        return (work/'words.asm').read_text().lower()
+
+    pair = ' mov a,l\n sub e\n mov l,a\n mov a,h\n sbb d\n mov h,a\n'
+    assert 'sub bx, dx' in emitted(pair + ' cpi 1\n ret')
+    assert 'add bx, dx' in emitted(pair.replace('sub', 'add').replace('sbb', 'adc') + ' cpi 1\n ret')
+    for observe in (' push psw', ' jz clear', ' jpe clear', ' daa'):
+        assert 'sub bx, dx' not in emitted(pair + observe + '\nclear: xra a\n ret')
+    assert 'sub bx, dx' in emitted(pair + ' jm clear\nclear: xra a\n ret')
+    assert 'sub bx, dx' not in emitted(pair.replace(' sub e', 'inner: sub e') + ' cpi 1')
+    assert 'sub bx, dx' not in emitted(' jz 104h\n' + pair + ' cpi 1')
+    assert 'mov cx, bx' in emitted(' mov b,h\n mov c,l\n ret')
+    assert 'mov cx, bx' not in emitted(' mov b,h\nother: mov c,l\n ret')
+    assert 'mov cx, bx' not in emitted(' mov b,l\n mov c,h\n ret')
+    compare = 'compare: mov a,d\n cmp h\n rnz\n mov a,e\n cmp l\n ret'
+    def comparison(use, routine=compare):
+        return emitted(' call compare\n' + use + '\nclear: xra a\n jmp 0\n' + routine)
+
+    assert 'cmp dx, bx' in comparison(' jc clear')
+    assert 'cmp dx, bx' not in comparison(' mov b,a')
+    assert 'cmp dx, bx' not in comparison(' jpe clear')
+    low = 'compare: mov a,e\n cmp l\n rnz\n mov a,d\n cmp h\n ret'
+    assert 'cmp dx, bx' not in comparison(' jc clear', low)
+    assert 'cmp dx, bx' in comparison(' jz clear', low)
+    assert 'cmp dx, bx' not in comparison(' jc clear\n call compare\n push psw')
+    observed = comparison(' push psw')
+    assert 'cmp dx, bx' not in observed and observed.count('xor ah, 10h') == 1
+    split = compare.replace(' mov a,e', 'inner: mov a,e')
+    assert comparison(' push psw', split).count('xor ah, 10h') == 2
+    assert 'cmp dh, bh' in emitted(' mov a,d\n cmp h\n mvi a,1\n ret')
+    assert 'cmp dh, bh' not in emitted(' mov a,d\n cmp h\n ret')
+    assert 'cmp dh, 0' in emitted(' mov a,d\n ora a\n mvi a,1\n ret')
+    assert 'cmp dh, dh' not in emitted(' mov a,d\n cmp a\n ret')
+    saved = ' sui 1\n push psw\n'
+    assert 'sahf' not in emitted(saved + ' xra a\n ret')
+    assert 'sahf' in emitted(saved + ' aci 0\n ret')
+    assert 'sahf' in emitted(saved.replace(' push', 'save: push') + ' xra a\n ret')
     # Two distinct entries share a conditional return. The first caller
     # observes Z, the second replaces every flag before any observation.
     shared = ''' org 100h
@@ -299,10 +398,38 @@ skip: pop psw
     assert code.count('xchg al, ah') == 3, code
     assert 'push dx' not in code and 'pop dx' in code, code
     assert code.count('sahf') == 1, code
+    # Every continuation kills A and all flags except the tested C/Z.
+    # Distinguish high-byte ordering, a low-byte borrow and equality.
+    short = ' org 100h\n'
+    for lhs, rhs, reject in ((0x100, 0xff, 'jc'), (0x1200, 0x1201, 'jnc'),
+                             (0xffff, 0xffff, 'jnz'), (0x100, 0, 'jz')):
+        short += f' lxi d,{lhs}\n lxi h,{rhs}\n call compare\n {reject} failed\n xra a\n'
+    short += ''' lxi d,good
+ jmp report
+failed: xra a
+ lxi d,bad
+report: mvi c,9
+ call 5
+ jmp 0
+''' + compare + '''
+good: db 'WORDS OK$'
+bad: db 'WORDS FAILED$'
+ end
+'''
     for target in ('msdos', 'cpm86'):
         _, build, execute = runner(work, target)
         for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+            build('words', short, flavor)
+            if flavor == 'nasm':
+                assert 'cmp dx, bx' in (work/'words.asm').read_text().lower()
+            output = execute('words')
+            assert b'WORDS OK' in output and b'FAILED' not in output, output
             build('flags', source, flavor)
+            suffix = '.a86' if flavor in ('asm86', 'drasm86') else '.asm'
+            instructions = {''.join(line.split(';', 1)[0].lower().split())
+                            for line in (work/('flags'+suffix)).read_text().splitlines()}
+            for operation in ('sub cx,dx', 'add bx,dx'):
+                assert operation.replace(' ', '') in instructions, (target, flavor, operation)
             output = execute('flags')
             assert b'FLAGS OK' in output and b'FAILED' not in output, output
             print(target, flavor, 'dead flags and branch-to-PSW preservation passed', flush=True)

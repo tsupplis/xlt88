@@ -50,6 +50,7 @@ append_event(void *context, const output_t *event)
 		dest->kind = source->kind;
 		dest->value = source->value;
 		dest->use_es = source->use_es;
+		dest->save_only = source->save_only;
 		dest->source_line = source->source_line;
 		dest->text = copy_text(source->text);
 		if (source->text && !dest->text)

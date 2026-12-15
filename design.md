@@ -83,23 +83,39 @@ calls must balance and each frame is limited to 32 words. PSW saves still
 read every flag. Recursion, possible writes to the return address, SP changes,
 XTHL and unresolved calls prevent this refinement.
 
-For bound programs a forward pass unions caller flag requirements through
+For bound programs a forward pass unions caller register and flag requirements through
 fall-through and tail branches. Back edges propagate actual requirements
 until stable before the next backward liveness pass. Startup, layout barriers,
 uncertain stack paths and exact scalar DW destinations retain all return
-flags. A location EQU also marks a possible entry. A known byte count over
+registers and flags. A location EQU also marks a possible entry. A known byte count over
 contiguous data ending in DS 0 does not expose a computed code pointer.
 Code-address arithmetic in expressions, external monitor transfers and
 indirect jumps still disable return refinement for the program. Scalar DW
 vectors assume dispatch to the listed address. Runtime modifications to
 that address require separate review.
 
-The PSW lowering always performs the source stack transfer. It restores A
+The translator combines paired byte copies and low/high ADD/ADC or SUB/SBB
+sequences in BC, DE and HL. Word arithmetic preserves high-byte sign and
+final carry. It requires dead Z, parity and auxiliary carry, and copies
+the high result to A when needed. A pair comparison ending in RNZ and a
+second comparison can use word CMP for equality, or for carry when the
+high byte comes first. If A or other flags are required, both byte paths
+join before a single auxiliary-carry correction. Interior entries, including
+numeric branch targets, and directives prevent folding. Source comments
+remain in order. These rewrites never widen memory operations.
+
+The PSW lowering always performs the source stack transfer. A corrected
+AH can feed an adjacent PUSH PSW directly if no flags remain live. It restores A
 and flags only when needed. AND may borrow DL when E is dead. DAA may borrow
 DX when both D and E are dead. The branch pass measures from the end of the
 prospective short instruction, excludes removed transfers and repeats until
 no more branches shrink. Fixed DB items and scalar DW items count toward
 distance. Variable layout, DW strings and ambiguous labels block shortening.
+
+The CP/M-86 backend marks ES saves for services that ignore incoming ES.
+The target pass can keep the original save on the stack across register
+argument moves. Labels, memory accesses, SP or ES use and control transfers
+stop the pass. Functions 27 and 31 still return their native ES:BX.
 
 Review implicit page alignment, low-byte pointer arithmetic, numeric/code
 pointers, inline return-address data, self-modification, SS:SP/DI/EI, native

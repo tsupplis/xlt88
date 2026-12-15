@@ -7,9 +7,9 @@ listings, cross-checked against H86. This is not exhaustive equivalence proof.
 
 | Program | XLT86 instruction bytes | xlt88 | Difference |
 | --- | ---: | ---: | ---: |
-| VTL-2 | 1626 | 1737 | +111 |
-| WASH15, XLT86 explicit port | 1672 | 1846 | +174 |
-| DISK7, XLT86 explicit port | 3440 | 3860 | +420 |
+| VTL-2 | 1626 | 1699 | +73 |
+| WASH15, XLT86 explicit port | 1672 | 1826 | +154 |
+| DISK7, XLT86 explicit port | 3440 | 3836 | +396 |
 
 Raw XLT86 DISK7 is 3429 bytes. The xlt88 measurement includes the five
 automatic ES prefixes. Reference inputs remain unchanged. The reports
@@ -21,11 +21,19 @@ All xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.
 Columns show instruction bytes after each pass. The mixed-service change
 does not affect these three shared-body dispatchers.
 
-| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Total saved | Loaded span before → after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 6 | 1936 → 1936 |
-| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 105 | 3888 → 3792 |
-| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 96 | 5456 → 5360 |
+| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Word and flag optimizations | Total saved | Loaded span before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 1699 | 44 | 1936 → 1936 |
+| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 1826 | 125 | 3888 → 3776 |
+| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 3836 | 120 | 5456 → 5328 |
+
+The latest change saves 82 instruction bytes across these inputs. Twelve
+paired register copies save 24 bytes. Two SUB/SBB sequences save 20.
+Four comparison routines share AC correction and a return, saving 24.
+Direct register tests save eight more bytes. Each application shares one
+ES save across a pair of CP/M-86 calls, saving six bytes in total.
+Compared with the preceding build, the loaded spans fall by 16 bytes
+in WASH and 32 in DISK. VTL's fixed ORG absorbs its 38-byte saving.
 
 With AF initially set, PCE preserved it after native OR and XOR while
 emu2 cleared it. The 8080 model requires AC clear. Where AC is live,
@@ -52,10 +60,11 @@ target/emitter combinations, out-of-range forms and cascaded shortening.
 
 ## VTL-2: classification
 
-The audit follows each of the 28 auxiliary-carry inversions until the first
+The audit follows each of the 28 source sites requiring AC correction until the first
 flag read, overwrite, return or unresolved call on each path. A site with
 several outcomes is counted once, giving PSW saves priority over BDOS and
-BDOS priority over returns.
+BDOS priority over returns. The two comparisons in cphd now share one
+correction, as do the two in cpbd. This leaves 26 emitted inversions.
 
 | First observation or analysis boundary | Sites | Classification |
 | --- | ---: | --- |
@@ -88,20 +97,20 @@ The complete net instruction-byte difference can be accounted for as follows:
 
 | Instruction family | xlt88 minus XLT86 bytes |
 | --- | ---: |
-| LAHF/SAHF | +32 |
-| XOR (including 28 auxiliary-carry inversions) | +80 |
+| LAHF/SAHF | +28 |
+| XOR (including 26 auxiliary-carry inversions) | +74 |
 | AND/OR | +4 |
-| PUSH/POP | +16 |
+| PUSH/POP | +14 |
 | XCHG | -2 |
 | ADD/SHL | +4 |
-| MOV | -52 |
-| Other, net | +29 |
-| Total | +111 |
+| MOV | -76 |
+| Other, net | +27 |
+| Total | +73 |
 
 These are families, not independent semantic causes. For example, AND's
 8080 auxiliary-carry handling contributes to several rows. ASM86 inserts 68
 CS overrides in XLT86's VTL memory accesses; xlt88 uses DS under the shared
-segment model. Those 68 bytes saved offset additional MOV instructions.
+segment model. Register copies account for another eight saved bytes.
 Both load spans remain 1936 bytes: extra code consumes fixed-ORG padding.
 
 Byte-register liveness removes four accumulator-restoring XCHGs and
@@ -120,8 +129,8 @@ one additional byte in VTL's nxtuu path; WASH and DISK are unchanged.
 
 | Pattern | WASH15 | DISK7 | Interpretation |
 | --- | ---: | ---: | --- |
-| Auxiliary-carry inversions | 14 | 53 | Same conservative flag strategy as VTL |
-| Static PUSH ES sites | 28 | 38 | Native-call preservation, including adapter/dispatch code |
+| Auxiliary-carry inversions | 13 | 52 | Same conservative flag strategy as VTL |
+| Static PUSH ES sites | 27 | 37 | Native-call preservation, including adapter/dispatch code |
 | Reset block instruction bytes | 61 | 61 | XLT86 uses MOV CL,13; INT 224 (4 bytes); xlt88 additionally selects drive, scans and restores DMA |
 | Reset data/reserved bytes added | 15/149 | 15/149 | OS semantics, not instruction optimizer overhead |
 | Extra near-JMP bytes before dispatch sharing | 51 | 81 | Branch expansion/dispatch; investigate ranges before changing |
@@ -154,9 +163,9 @@ SS initially different from DS and with IF initially clear and set. All
 
 | Program and site | Ported XLT86 | xlt88 |
 | --- | --- | --- |
-| WASH startup | SS = DS, SP = 0E2Eh, IF set | SS = DS, SP = 0F80h, IF clear |
-| DISK startup | SS = DS, SP = 1400h, IF set | SS = DS, SP = 1648h, IF preserved |
-| DISK reset | SS unchanged, SP = 1400h, IF preserved | SS = DS, SP = 1648h, IF preserved |
+| WASH startup | SS = DS, SP = 0E2Eh, IF set | SS = DS, SP = 0F6Ch, IF clear |
+| DISK startup | SS = DS, SP = 1400h, IF set | SS = DS, SP = 1630h, IF preserved |
+| DISK reset | SS unchanged, SP = 1400h, IF preserved | SS = DS, SP = 1630h, IF preserved |
 
 SP addresses follow each build's layout. The WASH port inserts STI after
 the source DI. The DISK port adds CLI/STI at startup and assumes SS remains
@@ -235,9 +244,9 @@ auxiliary-carry bit differed for 44 XLT86 forms. CMA produced 67h in both
 translations, with PSW 02h in XLT86 and the expected 03h in xlt88. These
 observations are specific to fresh translations and the tested inputs.
 
-## Caller-aware flag analysis
+## Caller-aware register and flag analysis
 
-The translator propagates each caller's live flags
+The translator propagates each caller's live registers and flags
 forward through the callee and unions requirements at shared returns. The
 backward liveness pass and the forward requirements converge together.
 Conditional returns preserve their tested flag and skipped path. Startup,
@@ -248,8 +257,9 @@ per frame and eight nested calls.
 
 WASH has seven calls to SDEHL, five to UPCASE and three to CHKLEGL. SDEHL
 returns no required flags. The union for each character routine is carry.
-Removing nine AC inversions and one constant AC repair saves 50 bytes. The
-three resulting routine bodies match XLT86 byte for byte. Extracted CMD code
+Removing nine AC inversions and one constant AC repair saved 50 bytes.
+The callers also discard A after SDEHL, allowing a three-byte body
+(`SUB BX,DX` and `RET`) in place of the previous 13 bytes. Extracted CMD code
 passed 49 subtraction pairs and all 256 byte inputs to each character routine
 in both builds.
 
@@ -270,25 +280,25 @@ net difference. Each cell gives xlt88 bytes minus XLT86 bytes.
 
 | Group | VTL | WASH | DISK |
 | --- | ---: | ---: | ---: |
-| AC inversion XOR | +84 | +42 | +159 |
-| LAHF and SAHF | +32 | +8 | +68 |
-| ES saves and restores | +12 | +56 | +76 |
+| AC inversion XOR | +78 | +39 | +156 |
+| LAHF and SAHF | +28 | +6 | +66 |
+| ES saves and restores | +10 | +54 | +74 |
 | Remaining stack operations | +4 | +16 | +24 |
-| MOV including segment prefixes | -52 | +24 | +34 |
+| MOV including segment prefixes | -76 | +14 | +20 |
 | XCHG | -2 | -2 | -1 |
 | Conditional and unconditional jumps | -3 | +11 | +14 |
 | CALL and INT | 0 | +13 | +17 |
 | CLI and STI | 0 | -1 | -2 |
 | ADD, SHL, RCL and RCR | +4 | -9 | -3 |
 | CMP, AND and OR | +32 | +16 | +34 |
-| SUB | +4 | +6 | +10 |
+| SUB and SBB | +4 | +4 | +8 |
+| RET | -2 | -1 | -1 |
 | XOR excluding AC inversions | -4 | -6 | -10 |
-| Total | +111 | +174 | +420 |
+| Total | +73 | +154 | +396 |
 
-The MOV difference in VTL consists of 16 extra register-copy bytes offset
-by 68 fewer segment prefixes. WASH has 20 extra immediate-load bytes,
-two extra register-copy bytes and two net memory-access bytes. DISK has
-30 extra immediate-load bytes, six extra register-copy bytes and two fewer
-prefixes. Adapter code contributes to several groups. DAD can omit the
+Each xlt88 application uses eight fewer register-copy bytes than XLT86.
+VTL also has 68 fewer segment prefixes. WASH has 20 extra immediate-load
+bytes and two extra memory-access bytes. DISK has 30 extra immediate-load
+bytes and two fewer prefixes. Adapter code contributes to several groups. DAD can omit the
 RCR/RCL carry transfer when only the new carry is live. Matching byte
 counts alone cannot establish equal side effects or justify deleting code.

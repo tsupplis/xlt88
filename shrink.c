@@ -166,6 +166,38 @@ is_instruction(const output_t *event, const char *name)
 }
 
 static int
+argument_move(const output_t *event)
+{
+	const operand_t *dst = &event->operands[0], *src = &event->operands[1];
+	if (!is_instruction(event, "mov") || dst->kind != operand_register ||
+	    same(dst->text, "sp") || same(dst->text, "es") || same(dst->text, "ss")) return 0;
+	return src->kind == operand_immediate || src->kind == operand_expression ||
+	    (src->kind == operand_register && !same(src->text, "sp") && !same(src->text, "es"));
+}
+
+/* Keep the saved segment on the stack across register-only setup.
+ * A label, memory access or stack observation ends the window. Only
+ * the backend can certify that the next body ignores incoming ES. */
+static void
+coalesce_segment_saves(target_program_t *program)
+{
+	for (size_t i = 0; i < program->count; ++i) {
+		output_t *pop = &program->events[i];
+		if (!is_instruction(pop, "pop") || pop->operands[0].kind != operand_register ||
+		    !same(pop->operands[0].text, "es")) continue;
+		size_t j = next(program, i);
+		while (j < program->count && argument_move(&program->events[j])) j = next(program, j);
+		if (j == program->count) continue;
+		output_t *push = &program->events[j];
+		if (is_instruction(push, "push") && push->operands[0].save_only &&
+		    push->operands[0].kind == operand_register && same(push->operands[0].text, "es")) {
+			clear_event(pop);
+			clear_event(push);
+		}
+	}
+}
+
+static int
 word_step(const output_t *event)
 {
 	const operand_t *op = &event->operands[0];
@@ -301,6 +333,7 @@ int
 target_shrink(target_program_t *program)
 {
 	int changed;
+	coalesce_segment_saves(program);
 	coalesce_flags(program);
 	reuse_flag_image(program);
 	defer_flag_restore(program);

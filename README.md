@@ -99,11 +99,11 @@ listings, cross-checked with initialized H86 byte totals; no timing claim is mad
 
 | Program | Fresh XLT86 instruction bytes | xlt88 instruction bytes | Runtime comparison / adjustments |
 | --- | ---: | ---: | --- |
-| VTL-2 | 1,626 | 1,737 | Console and script transcripts match. No reference port edits |
-| WASH15 | 1,672 | 1,846 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes. Raw output has two assembly errors |
-| DISK7 | 3,440 | 3,860 | Browsing, free-space and copying match. XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
+| VTL-2 | 1,626 | 1,699 | Console and script transcripts match. No reference port edits |
+| WASH15 | 1,672 | 1,826 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes. Raw output has two assembly errors |
+| DISK7 | 3,440 | 3,836 | Browsing, free-space and copying match. XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
 
-VTL-2 has 129 versus 18 bytes of ORG padding. Both loaded spans round to 1,936
+VTL-2 has 129 versus 56 bytes of ORG padding. Both loaded spans round to 1,936
 bytes despite the instruction difference. WASH15 and DISK7 each add 15 initialized
 and 149 reserved bytes in xlt88's BDOS reset adapter; this implements source OS
 behaviour and must not be counted as gratuitous optimizer overhead. Reports
@@ -124,13 +124,17 @@ classifies flag, register, OS-adapter and native-port differences in all three.
 Sharing equivalent guarded CP/M-86 service bodies saves 19 WASH bytes while
 retaining the original selector checks and native fallback.
 
-On identical inputs VTL-2 saves 6 instruction bytes, WASH15 saves 105 and
-DISK7 saves 96 against the starting build. These figures include the cost
+On identical inputs VTL-2 saves 44 instruction bytes, WASH15 saves 125 and
+DISK7 saves 120 against the starting build. These figures include the cost
 of clearing observable auxiliary carry after OR and XOR. The return analysis
 removes two auxiliary-carry corrections in WASH15 and three in DISK7.
 Exact DW vectors retain all flags at their destinations. Other routines
 can now use their callers' requirements through loops and balanced saves.
-VTL-2 now uses 48 LAHF and 48 SAHF instructions, compared with 32 of each in
+Paired byte operations can now use native word instructions. WASH15's
+SDEHL drops from 13 to 3 bytes because its callers need the word result
+and can discard A and the flags. Byte comparisons can share the final AC
+correction, and nearby CP/M-86 services can share an ES save.
+VTL-2 now uses 46 LAHF and 46 SAHF instructions, compared with 32 of each in
 XLT86. Mixed BDOS dispatch chains save flags once across all selector tests.
 The [audit](compare.md) separates earlier adapter costs from these savings.
 

@@ -196,11 +196,11 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
 }
 
 typedef struct return_path {
-	unsigned char need, incoming;
+	unsigned short need, incoming;
 } return_path_t;
 
 /* Unbounded entries invalidate the caller set. Exact vectors contribute
- * all flags at their destinations in return_masks instead. */
+ * all registers and flags at their destinations in return_masks instead. */
 static int
 bounded_entries(const source_program_t *source, const flow_graph_t *graph)
 {
@@ -213,7 +213,7 @@ bounded_entries(const source_program_t *source, const flow_graph_t *graph)
 	return 1;
 }
 
-/* Carry the caller's flag requirements forward to each possible RET.
+/* Carry the caller's register and flag requirements forward to each possible RET.
  * The marker distinguishes a proven empty mask from a disconnected entry.
  * Start each loop with actual caller requirements. Propagate them to a
  * fixed point before letting backward liveness rely on a missing bit. */
@@ -221,30 +221,30 @@ static int
 return_masks(const source_program_t *source, const flow_graph_t *graph,
     const call_summary_t *summary, const unsigned short *before, return_path_t *paths)
 {
-	enum { reached = flag_all + 1, targeted = reached << 1 };
+	enum { reached = live_all + 1, targeted = reached << 1 };
 	int changed = 0, revisit;
 	for (size_t i = 0; i < source->count; ++i) {
 		const flow_node_t *node = &graph->nodes[i];
 		if (node->target < 0) continue;
 		if (node->kind == flow_call) {
 			unsigned need = node->next >= 0 && balanced(summary[node->target]) ?
-			    before[node->next] & flag_all : flag_all;
+			    before[node->next] : live_all;
 			paths[node->target].incoming |= reached | need;
 		}
 		else paths[node->target].incoming |= targeted;
 	}
 	do {
-		unsigned fall = reached | flag_all;
+		unsigned fall = reached | live_all;
 		revisit = 0;
 		for (size_t i = 0; i < source->count; ++i) {
 			const flow_node_t *node = &graph->nodes[i];
 			const statement_t *stmt = &source->records[i].statement;
 			unsigned entry = fall | paths[i].incoming;
-			if (source->bindings[i].indirect_entry) entry |= reached | flag_all;
+			if (source->bindings[i].indirect_entry) entry |= reached | live_all;
 			/* A branch target can still be waiting for a backward edge.
 			 * A disconnected instruction has unknown entry conditions. */
 			if (!entry && *stmt->opcode && strcmp(stmt->opcode, "equ"))
-				entry = reached | flag_all;
+				entry = reached | live_all;
 			paths[i].incoming = entry;
 			if (node->kind == flow_branch && node->target >= 0 && (entry & reached)) {
 				return_path_t *dest = &paths[node->target];
@@ -252,19 +252,19 @@ return_masks(const source_program_t *source, const flow_graph_t *graph,
 				dest->incoming |= entry;
 			}
 			/* A region can start at startup or after inline data. */
-			if (node->kind == flow_barrier) fall = reached | flag_all;
+			if (node->kind == flow_barrier) fall = reached | live_all;
 			else if (node->next < 0) fall = 0;
 			else if ((node->kind == flow_next && !stack_neutral(stmt) &&
 			    (!summary[i].known || summary[i].words < 0)) ||
 			    (node->kind == flow_call && (node->target < 0 || !balanced(summary[node->target]))))
-				fall = reached | flag_all;
+				fall = reached | live_all;
 			else fall = entry;
 		}
 	} while (revisit);
 	for (size_t i = 0; i < source->count; ++i) {
 		unsigned entry = paths[i].incoming;
 		paths[i].incoming = 0;
-		unsigned need = (entry & reached) ? entry & flag_all : flag_all;
+		unsigned need = (entry & reached) ? entry & live_all : live_all;
 		if (need != paths[i].need) {
 			paths[i].need = need;
 			changed = 1;
@@ -297,7 +297,7 @@ live_plan(const source_program_t *source, unsigned short **after)
 	}
 	for (size_t i = 0; i < count; ++i) {
 		before[i] = live_all;
-		if (paths) paths[i].need = flag_all;
+		if (paths) paths[i].need = live_all;
 		if (graph.nodes[i].kind == flow_next)
 			steps[i] = effects(&source->records[i].statement);
 	}
@@ -318,7 +318,7 @@ live_plan(const source_program_t *source, unsigned short **after)
 				live = !strcmp(op, "jmp") ? taken : live | taken;
 			}
 			if (paths && node->kind == flow_return) {
-				unsigned returned = (live_all & ~flag_all) | paths[i].need;
+				unsigned returned = paths[i].need;
 				live = node->conditional ? live | returned : returned;
 			}
 			result[i] = live;

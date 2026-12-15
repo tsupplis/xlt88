@@ -23,19 +23,17 @@ IN/OUT/DI/EI/HLT have native instruction checks, not hardware-equivalence proof.
 
 ## Evidence and dependency
 
-The December 2026 batch passed 67 of 70 commands on the first run. VTL-2
-and Forth timed out during scripted console input under concurrent load.
-Both passed separately with the same 60-second timeout and assertions.
-The final result was 69 of 70 commands, including 70,400 arithmetic and
-8,192 AND cases. Unpatched WASH copy now passes.
-The installed emu2 clears AF on ROL in cpufinal.py and a standalone probe.
-See [emu2 #94](https://github.com/johnsonjh/emu2-cpm86/issues/94) and
-[Intel's flag contract](https://intel.github.io/SDM/instruction/RCL-RCR-ROL-ROR.html).
-All eight builds reported C6h instead of D6h on the second RLC case under
-emu2. PCE in 8088 mode passed the first 64 RLC cases on each build.
-The monitor reads back the loaded code before execution and checks the
-exit marker and result. A negative control requires the failing case index,
-accumulator and PSW. The default emu2 regression still reports the failure.
+After the word and flag optimizations, PCE in 8088 mode passed 81,536 CPU
+checks. The separate arithmetic suite passed all 70,400 cases.
+Each target and assembler combination passed 10,192 checks. The monitor
+reads back the loaded code before execution and checks the exit marker and
+result. A deliberately incorrect expected flag verifies failure reporting.
+These probes use a local console and exit fixture without booting an OS.
+
+The installed emu2 clears AF on ROL. The default CPU quick check still
+reports C6h instead of D6h on the second DOS/NASM RLC case. A standalone
+probe reproduces the difference. See [emu2 #94](https://github.com/johnsonjh/emu2-cpm86/issues/94)
+and [Intel's flag contract](https://intel.github.io/SDM/instruction/RCL-RCR-ROL-ROR.html).
 COM passed opcode, map, state, boundary and pointer-relocation tests across
 eight native combinations. Targeted sanitizer checks passed.
 
@@ -62,11 +60,12 @@ passed the tested transcript and file comparisons.
 
 | Work item | Verified result |
 | --- | --- |
-| Register and flag liveness | Per-byte tracking across direct control flow. Dead PSW restores and temporary DX saves can be omitted. |
+| Register and flag liveness | Caller requirements include registers and flags. Comparisons can avoid temporary A copies, share AC correction or feed a saved PSW directly. |
+| Word operations | Paired copies, ADD/ADC, SUB/SBB and comparisons use native word instructions where observable results agree. WASH15 SDEHL is 3 bytes. |
 | Call-site analysis | Store-free paths through eight nested calls and up to 32 balanced stack words per frame. Loops and shared returns combine caller requirements. Exact DW entries retain all flags. Unbounded jumps and uncertain stack effects remain conservative. |
 | Branch shortening | Repeated shortening, signed displacement boundaries and layout barriers tested. All eight builds encode and run the +127 and −128 cases. |
-| BDOS dispatch | Shared CP/M-86 bodies retain native fallback. Mixed services use one flag save per chain. |
-| Application measurements | VTL-2 1737 bytes, WASH15 1846, DISK7 3860. Reductions of 6, 105 and 96 instruction bytes from the measured starting build. |
+| BDOS dispatch | Shared CP/M-86 bodies retain native fallback. Mixed services use one flag save per chain. Eligible adjacent calls share one ES save. |
+| Application measurements | VTL-2 1699 bytes, WASH15 1826, DISK7 3836. Reductions of 44, 125 and 120 instruction bytes from the measured starting build. |
 | Register, memory and PSW checks | Both translators pass the 32-state nested-call and overlapping-store test. On 96 operand probes both match every result byte. xlt88 matches 96 PSWs and XLT86 matches 51. |
 | Stack and interrupt checks | Twelve SS/SP/IF cases passed. The manual XLT86 ports enable interrupts at startup. xlt88 keeps WASH disabled and preserves the incoming DISK7 state. |
 

@@ -22,6 +22,16 @@ native_bdos(const emitter_t *out)
 	instruction(out, "int", value(operand_interrupt, 0xe0), no_operand);
 }
 
+/* Ordinary CP/M 2.2 services take offset arguments in DX, never ES.
+ * The outermost save must still preserve a prior ES:BX result. */
+static void
+save_es(const emitter_t *out)
+{
+	operand_t segment = operand(operand_register, "es");
+	segment.save_only = 1;
+	instruction(out, "push", segment, no_operand);
+}
+
 static void
 reset_call(const emitter_t *out, long function)
 {
@@ -43,7 +53,7 @@ shared_bdos(const emitter_t *out, const unsigned char *functions, size_t count)
 		    f == 38 || f == 39) return 0;
 	}
 	if (!out) return 1;
-	instruction(out, "push", operand(operand_register, "es"), no_operand);
+	save_es(out);
 	emit(out, output_comment, "shared native BDOS lowering; CL selects service", no_operand, no_operand);
 	emit(out, output_line_end, NULL, no_operand, no_operand);
 	native_bdos(out);
@@ -193,7 +203,7 @@ bdos(const emitter_t *out, long function, unsigned long site)
 	 * File operations return AL=BL
 	 * (mapped A=L), use the native DMA, and need no shadow FCB or runtime.
 	 * These services have no ES result. Keep the caller's segment. */
-	instruction(out, "push", operand(operand_register, "es"), no_operand);
+	save_es(out);
 	emit(out, output_comment, service, no_operand, no_operand);
 	emit(out, output_line_end, NULL, no_operand, no_operand);
 	if (function == 6) {

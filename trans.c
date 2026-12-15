@@ -45,6 +45,8 @@ typedef struct translation {
 	os_values_t bdos_values;
 	int fcb_call, grow_fcb, far_read;
 	size_t limit_step;
+	const unsigned short *live_after;
+	size_t consumed;
 	unsigned short live;
 	int auxiliary_dead;
 	int noncarry_dead;
@@ -188,6 +190,43 @@ inr(translation_t *ctx)
 	instruction(ctx->out, "inc", register_operand(ctx->statement.first, 0), no_operand);
 }
 
+/* Collect a single-entry window. Even a numeric target with no user
+ * label must keep its own instruction. Comments still emit on their lines. */
+static size_t
+window(const translation_t *ctx, const statement_t **items, size_t *lines, size_t count)
+{
+	size_t n = 0;
+	for (size_t i = ctx->source_line - 1; i < ctx->source->count && n < count; ++i) {
+		const source_record_t *r = &ctx->source->records[i];
+		const source_binding_t *b = &ctx->source->bindings[i];
+		if (r->problem || b->problem || (n && (*r->statement.label || b->internal ||
+		    b->indirect_entry || b->code_alignment))) break;
+		if (!*r->statement.opcode) continue;
+		lines[n] = i;
+		items[n++] = &r->statement;
+	}
+	return n;
+}
+
+static int
+byte_op(const statement_t *s, const char *op, const char *first, const char *second)
+{
+	return !strcmp(s->opcode, op) && equal_name(s->first, first) && equal_name(s->second, second);
+}
+
+/* AH already contains the source PSW flags. */
+static void
+push_image(translation_t *ctx, unsigned live)
+{
+	instruction(ctx->out, "xchg", reg("al"), reg("ah"));
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	instruction(ctx->out, "push", reg("ax"), no_operand);
+	if (live & reg_a) {
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "xchg", reg("al"), reg("ah"));
+	}
+}
+
 /* x86 AF records a nibble borrow, while 8080 AC records its inverse. */
 static void
 invert_auxiliary_carry(translation_t *ctx)
@@ -198,6 +237,16 @@ invert_auxiliary_carry(translation_t *ctx)
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "xor", reg("ah"), value(operand_immediate, 16));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	/* If PUSH PSW is the final observer, consume the corrected image
+	 * directly. Even a subsequent carry-only use needs SAHF. */
+	const statement_t *s[2];
+	size_t line[2];
+	if (window(ctx, s, line, 2) == 2 && byte_op(s[1], "push", "psw", "") &&
+	    !(ctx->live_after[line[1]] & flag_all)) {
+		push_image(ctx, ctx->live_after[line[1]]);
+		ctx->consumed = line[1] - line[0];
+		return;
+	}
 	instruction(ctx->out, "sahf", no_operand, no_operand);
 }
 
@@ -421,9 +470,136 @@ cmc(translation_t *ctx)
 	instruction(ctx->out, "cmc", no_operand, no_operand);
 }
 
+static const char *const halves[][2] = {{"c", "b"}, {"e", "d"}, {"l", "h"}};
+
+static const char *const *
+pair_for(const char *name, int high)
+{
+	for (size_t i = 0; i < sizeof(halves) / sizeof(*halves); ++i)
+		if (equal_name(name, halves[i][high])) return halves[i];
+	return NULL;
+}
+
+/* A byte comparison returns the last byte tested in A. When either
+ * outcome exposes it, keep that assignment on both paths. */
+static void
+compare_byte(translation_t *ctx, const char *lhs, const char *rhs, unsigned live)
+{
+	operand_t left = register_operand(lhs, 0);
+	if (live & reg_a) {
+		instruction(ctx->out, "mov", reg("al"), left);
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		left = reg("al");
+	}
+	instruction(ctx->out, "cmp", left, register_operand(rhs, 0));
+}
+
+/* RNZ observes only Z, so the two exits can share a single AC repair.
+ * A word CMP preserves equality in either order and unsigned ordering
+ * only when the high bytes are compared first. */
+static int
+compare_pair(translation_t *ctx, const statement_t **s, unsigned live)
+{
+	if (!byte_op(s[2], "rnz", "", "") || !byte_op(s[5], "ret", "", "") ||
+	    strcmp(s[1]->opcode, "cmp") || *s[1]->second) return 0;
+	for (int k = 0; k < 2; ++k) {
+		const char *const *d = pair_for(s[0]->second, k);
+		const char *const *r = pair_for(s[1]->first, k);
+		if (!d || !r || !byte_op(s[3], "mov", "a", d[1-k]) ||
+		    !byte_op(s[4], "cmp", r[1-k], "")) continue;
+		if (!(live & (reg_a | flag_sign | flag_auxiliary | flag_parity)) &&
+		    (k || !(live & flag_carry))) {
+			instruction(ctx->out, "cmp", register_operand(d[1], 1), register_operand(r[1], 1));
+		} else {
+			int done = ctx->label_number++;
+			compare_byte(ctx, d[k], r[k], live);
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			instruction(ctx->out, "jnz", operand(operand_internal_label, NULL), value(operand_immediate, done));
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			compare_byte(ctx, d[1-k], r[1-k], live);
+			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+			emit(ctx->out, output_internal_definition, NULL, value(operand_immediate, done), no_operand);
+			ctx->auxiliary_dead = !(live & flag_auxiliary);
+			invert_auxiliary_carry(ctx);
+		}
+		return 1;
+	}
+	return 0;
+}
+
+/* A is just a temporary for these tests. Restrict both operands to
+ * registers so memory addressing and segment selection stay unchanged. */
+static int
+register_test(translation_t *ctx, const statement_t *load, const statement_t *test, unsigned live)
+{
+	operand_t lhs = register_operand(load->second, 0);
+	if ((live & reg_a) || lhs.kind != operand_register || equal_name(load->second, "a")) return 0;
+	if (byte_op(test, "ora", "a", "")) {
+		if (live & flag_auxiliary) instruction(ctx->out, "cmp", lhs, value(operand_immediate, 0));
+		else instruction(ctx->out, "or", lhs, lhs);
+		return 1;
+	}
+	if (strcmp(test->opcode, "cmp") || *test->second) return 0;
+	operand_t rhs = register_operand(test->first, 0);
+	if (rhs.kind != operand_register || equal_name(test->first, "a")) return 0;
+	instruction(ctx->out, "cmp", lhs, rhs);
+	ctx->auxiliary_dead = !(live & flag_auxiliary);
+	invert_auxiliary_carry(ctx);
+	return 1;
+}
+
+/* BC, DE and HL occupy CX, DX and BX. A word operation has the same
+ * carry and sign as its high-byte step, but not Z, parity or AC. */
+static int
+mov_sequence(translation_t *ctx)
+{
+	const statement_t *s[6];
+	size_t line[6];
+	size_t n = window(ctx, s, line, 6);
+	if (n < 2) return 0;
+	if (!equal_name(s[0]->first, "a")) {
+		for (int k = 0; k < 2; ++k) {
+			const char *const *d = pair_for(s[0]->first, k);
+			const char *const *r = pair_for(s[0]->second, k);
+			if (!d || !r || !byte_op(s[1], "mov", d[1-k], r[1-k])) continue;
+			instruction(ctx->out, "mov", register_operand(d[1], 1), register_operand(r[1], 1));
+			ctx->consumed = line[1] - line[0];
+			return 1;
+		}
+		return 0;
+	}
+	if (n == 6 && compare_pair(ctx, s, ctx->live_after[line[5]])) {
+		ctx->consumed = line[4] - line[0]; /* Leave the common RET. */
+		return 1;
+	}
+	if (register_test(ctx, s[0], s[1], ctx->live_after[line[1]])) {
+		ctx->consumed = line[1] - line[0];
+		return 1;
+	}
+	if (n != 6) return 0;
+	unsigned live = ctx->live_after[line[5]];
+	const char *const *d = pair_for(s[0]->second, 0);
+	const char *const *r = pair_for(s[1]->first, 0);
+	if (!d || !r || (live & (flag_zero | flag_parity | flag_auxiliary)) ||
+	    !byte_op(s[2], "mov", d[0], "a") || !byte_op(s[3], "mov", "a", d[1]) ||
+	    !byte_op(s[5], "mov", d[1], "a")) return 0;
+	const char *op;
+	if (byte_op(s[1], "sub", r[0], "") && byte_op(s[4], "sbb", r[1], "")) op = "sub";
+	else if (byte_op(s[1], "add", r[0], "") && byte_op(s[4], "adc", r[1], "")) op = "add";
+	else return 0;
+	instruction(ctx->out, op, register_operand(d[1], 1), register_operand(r[1], 1));
+	if (live & reg_a) {
+		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+		instruction(ctx->out, "mov", reg("al"), register_operand(d[1], 0));
+	}
+	ctx->consumed = line[5] - line[0];
+	return 1;
+}
+
 static void
 mov(translation_t *ctx)
 {
+	if (mov_sequence(ctx)) return;
 	instruction(ctx->out, "mov", register_operand(ctx->statement.first, 0), read_operand(ctx, ctx->statement.second));
 }
 
@@ -559,13 +735,7 @@ push(translation_t *ctx)
 	if (equal_name(ctx->statement.first, "psw")) {
 		instruction(ctx->out, "lahf", no_operand, no_operand);
 		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		instruction(ctx->out, "xchg", reg("al"), reg("ah"));
-		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		instruction(ctx->out, "push", reg("ax"), no_operand);
-		if (ctx->live & reg_a) {
-			emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-			instruction(ctx->out, "xchg", reg("al"), reg("ah"));
-		}
+		push_image(ctx, ctx->live);
 	} else {
 		instruction(ctx->out, "push", register_operand(ctx->statement.first, 1), no_operand);
 	}
@@ -1529,6 +1699,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		goto cleanup;
 	}
 	ctx->regions_sorted = regions.reordered;
+	ctx->live_after = live;
 	emit(ctx->out, output_header, backend->name, no_operand, no_operand);
 	ctx->service = backend->bdos;
 	if (backend->prepare) {
@@ -1546,6 +1717,10 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		ctx->source_line = record->line;
 		ctx->record = record;
 		ctx->statement = record->statement;
+		if (ctx->consumed) {
+			--ctx->consumed;
+			ctx->statement.opcode[0] = 0;
+		}
 		if (bindings[i].code_alignment > 1) {
 			/* Sequential execution may cross target-only padding. */
 			emit(ctx->out, output_alignment, NULL, value(operand_immediate, bindings[i].code_alignment),

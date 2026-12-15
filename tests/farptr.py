@@ -1,5 +1,6 @@
 """Check automatic far reads and compare native results with a raw INT E0h."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from toolrun import runner, exe
@@ -23,7 +24,40 @@ bad: db 'POINTER FAILED$'
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     _, build, execute = runner(work, 'cpm86')
+    for middle, saves in (('', 1), ('entry: nop\n', 2), (' push h\n', 2),
+                          (' mov b,m\n', 2), (' sphl\n', 2), ('entry:\n', 2)):
+        build('saves', ' org 100h\n mvi c,26\n call 5\n' + middle +
+              ' lxi d,80h\n mvi c,20\n call 5\n ret\n end\n', 'nasm')
+        code = (work/'saves.asm').read_text().lower()
+        assert code.count('push es') == code.count('pop es') == saves, code
     for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+        # Console status and current drive need no input files or keystrokes.
+        # Force both services to clobber ES even if the emulator preserves it.
+        def check_shared_save(assembly):
+            prefix = '$' if flavor == 'nasm' else 's'
+            prepare, probe = prefix+'prepare:', prefix+'probe:'
+            before, rest = assembly.split(prepare)
+            calls, after = rest.split(probe)
+            assert calls.count('push es') == calls.count('pop es') == 1, (flavor, calls)
+            calls, count = re.subn(r'(?m)^([ \t]*int[ \t]+.*)$',
+                                   r'\1\n mov ax,2222h\n mov es,ax', calls)
+            assert count == 2, (flavor, calls)
+            return before + prepare + '''
+ push es
+ mov ax,1111h
+ mov es,ax
+''' + calls + probe + f'''
+ mov ax,es
+ pop es
+ cmp ax,1111h
+ jne {prefix}failed
+''' + after
+
+        build('saves', source.replace('FUNCTION', '11\n call 5\n mvi c,25'),
+              flavor, patch=check_shared_save)
+        output = execute('saves')
+        assert b'POINTER OK' in output and b'FAILED' not in output, (flavor, output)
+
         # A join with an ordinary pointer, a half overwrite and a later
         # service all invalidate automatic segment selection.
         for change, count in ((' inx h\n', 1), (' mvi l,0\n', 0),
@@ -91,7 +125,7 @@ with tempfile.TemporaryDirectory() as directory:
             build('pointer', text, flavor, patch=patch)
             output = execute('pointer')
             assert b'POINTER OK' in output and b'FAILED' not in output, (flavor, function, output)
-        print(flavor, '27/31 known/dynamic native ES:BX, explicit far reads and later ES preservation passed', flush=True)
+        print(flavor, 'shared ES save, 27/31 native ES:BX, far reads and later ES preservation passed', flush=True)
     # DOS must keep these CP/M system-data interfaces unsupported.
     (work/'pointer.80').write_text(source.replace('FUNCTION', '31'))
     result = subprocess.run([str(exe), '--target=msdos', str(work/'pointer.80'),
