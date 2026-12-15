@@ -105,6 +105,20 @@ good: db 'LOOP OK$'
 bad: db 'FAILED$'
  end
 '''
+shared = ''' org 100h
+ xra a
+ jnz distant
+ jz distant
+ jmp 0
+''' + ' nop\n'*140 + '''distant: jnz fail
+ lxi d,ok
+ mvi c,9
+ call 5
+fail: jmp 0
+ok: db 'SHARED OK$'
+ end
+'''
+
 with tempfile.TemporaryDirectory() as directory:
     work=Path(directory)
     command,_,_=runner(work,'msdos')
@@ -114,6 +128,18 @@ with tempfile.TemporaryDirectory() as directory:
         report = command([str(exe), '--opt-report', 'test.80', 'test.asm']).decode()
         return (work/'test.asm').read_text(), report
 
+    for gap, expected in ((123,True),(124,False)):
+        code, report = trace(' jmp distant\n' + ' nop\n'*gap +
+                             ' jmp distant\n' + ' nop\n'*140 + 'distant: ret')
+        assert ('\tapplied\tshare-jump\t' in report) == expected, report
+    code, report = trace('entry: jmp distant\n jmp distant\n'+' nop\n'*140+'distant: ret')
+    assert '\tapplied\tshare-jump\t' in report and '$entry:L@' not in code, code[:150]
+    for barrier in (' align 256\n',' ds 300\n'):
+        _, report = trace(' jmp distant\n'+barrier+' jmp distant\n'+' nop\n'*140+'distant: ret')
+        assert '\tapplied\tshare-jump\t' not in report
+    for gap, expected in ((125,True),(126,False)):
+        code, report = trace(' ret\n'+' nop\n'*gap+' rz\n jmp 0')
+        assert ('\tapplied\tshare-ret\t' in report) == expected, report
     tail = ' dcx b\n mov a,c\n ora b\n jnz top\n'
     for gap in (126, 127):
         code, report = trace('top:\n' + ' nop\n'*gap + tail + ' xra a\n ret')
@@ -161,6 +187,16 @@ with tempfile.TemporaryDirectory() as directory:
             assert b'LOOP OK' in execute('count'), (target,flavor)
             build('branch',source,flavor)
             assert b'BRANCH OK' in execute('branch'), (target,flavor)
+            build('shared',shared,flavor)
+            assert b'SHARED OK' in execute('shared'), (target,flavor)
+            returns = shared.replace(' jnz distant\n jz distant', ' call testret\n jz distant').replace(
+                'fail: jmp 0', 'fail: jmp 0\n ret\ntestret: rnz\n rz\n jmp fail')
+            build('retcase',returns,flavor)
+            assert b'SHARED OK' in execute('retcase'), (target,flavor)
+            if flavor == 'nasm':
+                assert (work/'shared.asm').read_text().count('jmp $distant') == 1
+                build('shared',shared,flavor,options=('--no-short-jumps',))
+                assert (work/'shared.asm').read_text().count('jmp $distant') == 2
             build('limits',limits,flavor)
             image = ((work/'limits.com').read_bytes() if target == 'msdos'
                      else (work/'limits.cmd').read_bytes()[384:])

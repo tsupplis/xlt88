@@ -22,14 +22,14 @@ this reader. The COM reader still decodes 8080 instructions only.
 
 | Group | Accepted forms |
 | --- | --- |
-| Loads | Byte registers and `(HL)`, immediate bytes and register pairs, `LD SP,HL`, A through BC/DE, A or HL through an absolute address |
-| Arithmetic | `ADD/ADC/SBC A,src`, `SUB/CP/AND/OR/XOR src`, byte and pair `INC/DEC`, `ADD/ADC/SBC HL,rr` with BC, DE, HL or SP |
+| Loads | Byte registers and `(HL)`, immediate bytes and register pairs, `LD SP,HL`, A through BC/DE, absolute loads and stores for A, BC, DE, HL and SP |
+| Arithmetic | `NEG`, `ADD/ADC/SBC A,src`, `SUB/CP/AND/OR/XOR src`, byte and pair `INC/DEC`, `ADD/ADC/SBC HL,rr` with BC, DE, HL or SP |
 | Branches | `JP`, `CALL`, `RET` with optional NZ/Z/NC/C/P/M/PE/PO, `JP (HL)`, `JP (IX)`, `JP (IY)`, `JR` with optional NZ/Z/NC/C, `DJNZ` |
 | Block transfer and search | `LDI/LDD/LDIR/LDDR`, `CPI/CPD/CPIR/CPDR` without operands. Use `CP n` for immediate compare. |
 | Block I/O | `INI/IND/INIR/INDR`, `OUTI/OUTD/OTIR/OTDR` |
 | Stack and exchange | `PUSH/POP` BC/DE/HL/AF/IX/IY, `EX DE,HL`, `EX (SP),HL` or IX/IY, `EXX`, `EX AF,AF'` |
 | IX and IY | Immediate and absolute word loads, absolute stores, `LD SP,IX/IY`, pair INC/DEC and ADD with BC, DE, SP or itself. Indexed bytes support LD, INC, DEC and the byte arithmetic and bit operations. |
-| Bits and shifts | `BIT/SET/RES` with literal bit 0..7, `RLC/RRC/RL/RR/SLA/SRA/SRL` on byte registers, (HL) or indexed bytes |
+| Bits and shifts | `RLD/RRD` between A and (HL), `BIT/SET/RES` with literal bit 0..7, `RLC/RRC/RL/RR/SLA/SRA/SRL` on byte registers, (HL) or indexed bytes |
 | Flags | `DAA`, AF stack and exchange, parity or signed overflow according to the instruction, documented S/Z/H/PV/N/C bits |
 | Other | `RLCA/RRCA/RLA/RRA`, `CPL/SCF/CCF`, `NOP/HALT/DI/EI`, `IN A,(n)`, `OUT (n),A`. Literal `RST` uses byte addresses 0 through 38h in steps of eight. Only RST 0 has a native exit mapping. |
 
@@ -51,8 +51,13 @@ decremented after input or before output. Verify the device mapping before
 running on hardware. See the [Zilog technical manual](https://www.homecomputermuseum.nl/wp-content/uploads/2025/02/Z80_CPU_Zilog_Technical_Manual_1977.pdf#page=47)
 and [Sean Young's block I/O flag notes](https://raine.1emulation.com/archive/dev/z80-documented.pdf#page=19).
 
-Index halves, register-port `IN r,(C)` and `OUT (C),r`, special I/R registers,
-interrupt modes and undocumented flag bits 3 and 5 remain outside this subset.
+`IN r,(C)` and `OUT (C),r` use the full BC port address for A, B, C, D,
+E, H or L. Input preserves carry and sets sign, zero and parity from
+the byte read. Output preserves flags.
+
+`IM 0/1/2`, `RETI`, `RETN` and transfers between A and I or R require
+a hardware port and stop translation. Index halves and undocumented
+flag bits 3 and 5 remain outside this subset.
 Hardware and BDOS calls retain the existing target-specific limitations.
 
 Programs using native Z80 extensions beyond relative branches reserve 16

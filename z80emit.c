@@ -260,6 +260,63 @@ block_io(const emitter_t *out, unsigned long site, operand_t mem,
 }
 
 static void
+parity_carry(const emitter_t *out, operand_t saved)
+{
+	/* Derive SZP from AL and retain only the incoming carry. */
+	step(out, "test", reg("al"), reg("al"));
+	step(out, "lahf", none, none);
+	step(out, "and", reg("ah"), imm(0xc4));
+	step(out, "and", saved, imm(1));
+	step(out, "or", reg("ah"), saved);
+	step(out, "sahf", none, none);
+	subtract_flag(out, 0);
+}
+
+static void
+digit_rotate(const emitter_t *out, operand_t mem, int left)
+{
+	step(out, "lahf", none, none);
+	step(out, "mov", octet(13), reg("ah"));
+	step(out, "mov", octet(14), reg("dl"));
+	step(out, "mov", reg("ah"), mem);
+	/* Exchange the low nibbles. RLD swaps memory nibbles before
+	 * the exchange, RRD afterwards. 8086 has no immediate count 4. */
+	if (left)
+		for (int i = 0; i < 4; ++i) step(out, "rol", reg("ah"), imm(1));
+	step(out, "mov", reg("dl"), reg("al"));
+	step(out, "xor", reg("dl"), reg("ah"));
+	step(out, "and", reg("dl"), imm(15));
+	step(out, "xor", reg("al"), reg("dl"));
+	step(out, "xor", reg("ah"), reg("dl"));
+	if (!left)
+		for (int i = 0; i < 4; ++i) step(out, "rol", reg("ah"), imm(1));
+	step(out, "mov", mem, reg("ah"));
+	step(out, "mov", reg("dl"), octet(14));
+	parity_carry(out, octet(13));
+}
+
+static void
+register_port(const emitter_t *out, operand_t byte, int input)
+{
+	/* Snapshot the source before DX becomes the port. Restore DE
+	 * before writing an input result that may itself target D or E. */
+	step(out, "mov", slot(14), reg("dx"));
+	step(out, "mov", octet(13), reg("al"));
+	if (input) {
+		step(out, "lahf", none, none);
+		step(out, "mov", octet(12), reg("ah"));
+	} else step(out, "mov", reg("al"), byte);
+	step(out, "mov", reg("dx"), reg("cx"));
+	if (input) {
+		step(out, "in", reg("al"), reg("dx"));
+		parity_carry(out, octet(12));
+	} else step(out, "out", reg("dx"), reg("al"));
+	step(out, "mov", reg("dx"), slot(14));
+	if (input) step(out, "mov", byte, reg("al"));
+	if (!input || strcmp(byte.text, "al")) step(out, "mov", reg("al"), octet(13));
+}
+
+static void
 bit_op(const emitter_t *out, const char *op, operand_t dst, unsigned bit, unsigned long site)
 {
 	unsigned mask = 1u << bit;
@@ -401,6 +458,27 @@ indexed_alu:
 			if (dst.kind == operand_byte_memory) dst.use_es = far_read;
 		}
 		bit_op(out, op, dst, s->first[0] - '0', site);
+	} else if (!strcmp(op, "rdpair") || !strcmp(op, "wrpair")) {
+		int load = !strcmp(op, "rdpair");
+		operand_t pair = regop(s->second, 1);
+		literal_arg.kind = operand_memory;
+		if (load && !strcmp(s->second, "sp") && backend->stack_segment)
+			backend->stack_segment(out);
+		step(out, "mov", load ? pair : literal_arg, load ? literal_arg : pair);
+	} else if (!strcmp(op, "neg")) {
+		bank(out);
+		step(out, "mov", reg("ah"), reg("al"));
+		step(out, "mov", reg("al"), imm(0));
+		step(out, "sub", reg("al"), reg("ah"));
+		overflow(out, site, 1);
+	} else if (!strcmp(op, "rld") || !strcmp(op, "rrd")) {
+		bank(out);
+		operand_t mem = operand(operand_byte_memory, "bx");
+		mem.use_es = far_read;
+		digit_rotate(out, mem, op[1] == 'l');
+	} else if (!strcmp(op, "inreg") || !strcmp(op, "outreg")) {
+		bank(out);
+		register_port(out, dst, *op == 'i');
 	} else if (!strcmp(op, "exx")) {
 		bank(out);
 		step(out, "xchg", reg("cx"), slot(4));

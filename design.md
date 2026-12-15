@@ -181,8 +181,10 @@ only when both bytes of HL are dead after the exchange. If non-carry flags
 are live, DAD shifts the saved AH right, adds the words, then rotates the
 new carry into bit zero of AH. SAHF restores all five flags last.
 
-AND may borrow DL when E is dead. DAA may borrow
-DX when both D and E are dead. The branch pass measures from the end of the
+AND and DAA may borrow DL when E is dead. DAA combines the low and high
+corrections before adding them to A. Short branches can reuse a nearby
+RET or an earlier jump to the same destination. The latter saves space
+at the cost of another taken branch. The branch pass measures from the end of the
 prospective short instruction, excludes removed transfers and repeats until
 no more branches shrink. Fixed DB items and scalar DW items count toward
 distance. Variable layout, DW strings and ambiguous labels block shortening.
@@ -288,3 +290,26 @@ The application tests compare VTL-2 console and file execution, five
 WASH15 transcripts, and four DISK7 transcripts plus a cross-drive copy.
 `tests/allreset.py` checks drive selection, DMA, directory-search results
 and file preservation in both CP/M-86 models.
+
+## Reading reports and listings
+
+Each row gives the expanded source record, decision, rule, estimated
+instruction bytes saved, reason, opcode, label and original location when
+available. Lowering decisions precede target optimizations, so records can
+appear more than once or out of order. For example, a word countdown can
+eliminate a four-byte zero test and then save another byte with `LOOP`.
+
+The final summary counts applied and skipped decisions. Estimates compare
+each rewrite with its local fallback. A skipped decision contributes zero.
+`?` indicates an unpriced rewrite, excluded from the byte sum. The sum
+does not predict the difference from a previous build, an assembler's
+final layout or a change in execution time. Check the exit status before
+using a report. Failed translations can produce partial output on stdout.
+
+In the listing, column two identifies the expanded record. A block row gives its
+first and last records. Edges refer to record numbers. A call's `next` is
+its continuation and `?` marks an unresolved local target. Live rows show
+the analysis use and kill masks and the values needed before and after each
+record. Assembly rows give the output line number in column three. Record
+zero covers generated setup and footer lines. A fused instruction can
+represent several source records.

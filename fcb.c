@@ -347,10 +347,14 @@ analyze(const source_program_t *source, const symbol_table_t *symbols,
 				if (base < 0 || (address + offset >= base && address + offset < base + object_size(source, symbols, &symbols->items[j]))) goto done;
 			}
 		}
-		if (equal(stmt->opcode, "lda") || equal(stmt->opcode, "lhld")) {
+		if (equal(stmt->opcode, "rdpair") && equal(stmt->second, "sp")) {
+			problem = "stack storage is not proven separate from FCBs"; goto done;
+		}
+		if (equal(stmt->opcode, "lda") || equal(stmt->opcode, "lhld") ||
+		    equal(stmt->opcode, "rdpair")) {
 			const symbol_t *address = binding(symbols, stmt->first);
 			const symbol_t *record = record_read(symbols, stmt->first,
-			    equal(stmt->opcode, "lhld") ? 2 : 1);
+			    equal(stmt->opcode, "lda") ? 1 : 2);
 			if (record && !record->is_equ && objects[record->id - 1] &&
 			    object_size(source, symbols, record) >= 36) allowed[i] = 1;
 			if (!allowed[i] && (!address || address->is_equ || address->source_address < 0)) {
@@ -385,7 +389,8 @@ analyze(const source_program_t *source, const symbol_table_t *symbols,
 		 * Reject stack/pointer tricks and dynamically computed transfers too. */
 		problem = "unproven memory write or pointer escape in FCB program";
 		if (equal(stmt->opcode, "sta") || equal(stmt->opcode, "shld") || equal(stmt->opcode, "stax") ||
-		    equal(stmt->opcode, "xthl") || equal(stmt->opcode, "pchl") || equal(stmt->opcode, "sphl") ||
+		    equal(stmt->opcode, "wrpair") || equal(stmt->opcode, "xthl") ||
+		    equal(stmt->opcode, "pchl") || equal(stmt->opcode, "sphl") ||
 		    equal(stmt->opcode, "push") || equal(stmt->opcode, "pop") ||
 		    ((equal(stmt->opcode, "mov") || equal(stmt->opcode, "mvi") || equal(stmt->opcode, "inr") ||
 		    equal(stmt->opcode, "dcr")) && equal(stmt->first, "m"))) goto done;

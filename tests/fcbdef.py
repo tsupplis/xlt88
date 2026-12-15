@@ -33,6 +33,40 @@ bad: db 'DEFAULT FAILED$'
 
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
+    # Z80 absolute pair transfers must follow the same field rules as HL.
+    def z80_access(access, private=False, safe=False):
+        handle = 'handle' if private else '5ch'
+        storage = 'handle: ds 36' if private else ''
+        source = work / 'fields.z80'
+        output = work / 'fields.asm'
+        source.write_text(f'org 100h\nld de,{handle}\nld c,15\ncall 5\n{access}\n'
+                          f'jp 0\nwordbuf: dw 0\n{storage}\nend\n')
+        output.write_text('preserve')
+        result = subprocess.run([str(exe), '--target=msdos', '--dialect=z80', source, output],
+                                capture_output=True)
+        if safe:
+            assert result.returncode == 0, (access, result.stderr)
+        else:
+            assert result.returncode == 1 and b'FCB analysis' in result.stderr, (access, result.stderr)
+            assert output.read_text() == 'preserve'
+
+    for pair in ('bc', 'de', 'sp'):
+        for addr in ('67h', '68h', '7fh'):
+            z80_access(f'ld ({addr}),{pair}')
+            z80_access(f'ld {pair},({addr})')
+        z80_access(f'ld (7dh),{pair}')
+        z80_access(f'ld {pair},(7eh)', safe=True)
+        z80_access(f'ld (66h),{pair}', safe=True)
+        z80_access(f'ld (handle-1),{pair}', private=True)
+        z80_access(f'ld {pair},(handle-1)', private=True)
+    for op in ('rld', 'rrd'):
+        z80_access(f'ld hl,67h\ninc hl\n{op}')
+        z80_access(f'ld hl,67h\ninc hl\nld bc,(wordbuf)\n{op}')
+        z80_access(f'ld hl,66h\n{op}', safe=True)
+    z80_access('ld sp,(wordbuf)', private=True)
+    z80_access('ld bc,(wordbuf)', private=True, safe=True)
+    z80_access('ld de,(handle+33)', private=True, safe=True)
+
     _, build, execute = runner(work, 'msdos')
     (work / 'input.dat').write_bytes(b'unchanged')
     for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):

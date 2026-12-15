@@ -434,6 +434,96 @@ shorten_branches(target_program_t *program)
 	return changed;
 }
 
+static int
+plain_return(const output_t *event)
+{
+	return is_instruction(event, "ret") && event->operands[0].kind == operand_register &&
+	    !event->operands[0].text;
+}
+
+/* A repeated long jump can reach a previous copy with rel8. Keep the
+ * first jump intact, so a taken path never follows a chain of relays.
+ * The ordinary folding pass can then turn Jcc/JMP into a single Jcc.
+ * A conditional skip over a plain RET can branch to an earlier RET. */
+static int
+share_jumps(target_program_t *program)
+{
+	long serial = 0;
+	for (size_t i = 0; i < program->count; ++i) {
+		const output_t *e = &program->events[i];
+		if (e->kind == output_internal_definition && same(e->text, "relay") &&
+		    e->operands[0].value > serial) serial = e->operands[0].value;
+	}
+	for (size_t i = 0; i < program->count; ++i) {
+		output_t *jump = &program->events[i];
+		const operand_t *dst = jump->operands;
+		if (disabled(program, jump)) continue;
+		int code = condition(jump);
+		size_t ret = 0;
+		if (code >= 0) {
+			ret = next(program, i);
+			if (ret == program->count || !plain_return(&program->events[ret]) ||
+			    disabled(program, &program->events[ret])) continue;
+			size_t skip = next(program, ret);
+			if (skip == program->count || !matches(jump, &program->events[skip])) continue;
+		} else if (!is_instruction(jump, "jmp") || jump->short_branch ||
+		    !((dst->kind == operand_branch && dst->text) ||
+		    (dst->kind == operand_internal_label && !same(dst->text, "relay")))) continue;
+		int distance = 2;
+		for (size_t j = i; j-- > 0;) {
+			output_t *prior = &program->events[j];
+			int size = target_byte_bound(prior);
+			if (size < 0 || (distance += size) > 128) break;
+			if (disabled(program, prior)) continue;
+			if (ret ? !plain_return(prior) : (!is_instruction(prior, "jmp") ||
+			    prior->operands[0].kind != dst->kind || !same(prior->operands[0].text, dst->text) ||
+			    prior->operands[1].value != jump->operands[1].value)) continue;
+			/* NASM keeps a source label on the instruction line. Place
+			 * the relay before that label so each has its own line. */
+			size_t at = j;
+			if (at && program->events[at-1].kind == output_label) --at;
+			long id;
+			if (at && program->events[at-1].kind == output_internal_definition &&
+			    same(program->events[at-1].text, "relay")) {
+				id = program->events[at-1].operands[0].value;
+			} else {
+				/* Append through the owning builder, then move the zero-byte
+				 * definition in front of the earlier jump. */
+				emitter_t out = target_builder(program);
+				unsigned long line = program->source_line;
+				program->source_line = prior->source_line;
+				id = ++serial;
+				emit(&out, output_internal_definition, "relay", value(operand_immediate, id), no_operand);
+				program->source_line = line;
+				if (program->failed) return 0;
+				output_t label = program->events[program->count-1];
+				memmove(program->events+at+1, program->events+at,
+				    (program->count-1-at) * sizeof(label));
+				program->events[at] = label;
+				jump = &program->events[++i];
+				if (ret) ++ret;
+			}
+			if (ret) {
+				char *inverse = malloc(strlen(conditions[code ^ 1])+1);
+				if (!inverse) return 0;
+				free((void *)jump->text);
+				jump->text = strcpy(inverse, conditions[code ^ 1]);
+				clear_event(&program->events[ret]);
+			}
+			char *name = malloc(sizeof("relay"));
+			if (!name) return 0;
+			free((void *)jump->operands[0].text);
+			jump->operands[0] = operand(operand_internal_label, strcpy(name, "relay"));
+			jump->operands[1] = value(operand_immediate, id);
+			jump->short_branch = 1;
+			target_note(program, jump->source_line, ret ? "share-ret" : "share-jump",
+			    1, 1, "same destination within rel8");
+			break;
+		}
+	}
+	return 1;
+}
+
 int
 target_shrink(target_program_t *program)
 {
@@ -444,6 +534,10 @@ target_shrink(target_program_t *program)
 	defer_flag_restore(program);
 	if (!counted_loops(program)) return 0;
 	/* Each success removes a JMP or permanently marks a branch short. */
+	do {
+		changed = shorten_branches(program);
+	} while (changed > 0);
+	if (changed < 0 || !share_jumps(program)) return 0;
 	do {
 		changed = shorten_branches(program);
 	} while (changed > 0);

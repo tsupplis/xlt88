@@ -32,6 +32,39 @@ end
 """
 
 
+def extended():
+    body = 'ld sp,stacktop\nld (saved),sp\nld sp,(saved)\n'
+    body += 'ld bc,1234h\nld (saved),bc\nld de,(saved)\n' + check('d',18) + check('e',52)
+    body += 'ld de,5678h\nld (saved),de\nld bc,(saved)\n' + check('b',86) + check('c',120)
+    for a, result, f in ((0,0,66),(1,255,147),(128,128,135),(16,240,131)):
+        body += f'ld a,{a}\nneg\n' + flags(f) + check('d',result)
+    for op, a, mem, result, stored, f in (
+            ('rld',0x12,0x34,0x13,0x42,1), ('rrd',0x12,0x34,0x14,0x23,5),
+            ('rrd',0x80,0,0x80,0,129), ('rld',0,0,0,0,69)):
+        body += f'ld hl,saved\nld (hl),{mem}\nld a,{a}\nscf\n{op}\n'
+        body += flags(f) + check('d',result) + check('(hl)',stored)
+    return program(body, 'saved: dw 0\nds 256\nstacktop: db 0')
+
+
+def register_ports():
+    body = ''
+    for reg in 'abcdehl':
+        body += f'ld bc,1234h\nld de,5678h\nld a,37\nscf\nin {reg},(c)\n'
+        body += f'out (c),{reg}\n' + flags(0x85) + check('d',129 if reg == 'a' else 37)
+    return program(body)
+
+
+def stub_register_ports(asm):
+    # Verify BC at input and the actual output byte. The port can change
+    # between operations when the input destination is B or C.
+    asm, ins = re.subn(r'(?im)^\s*in\s+al,\s*dx\s*$',
+                       '\tcmp dx,1234h\n\tje $+3\n\thlt\n\tmov al,129', asm)
+    asm, outs = re.subn(r'(?im)^\s*out\s+dx,\s*al\s*$',
+                        '\tpushf\n\tcmp al,129\n\tje $+3\n\thlt\n\tpopf', asm)
+    assert ins == outs == 7
+    return asm
+
+
 def words():
     body = ''
     # Explicit S Z H P/V N C expectations, including carry and signed overflow.
@@ -137,8 +170,16 @@ def stub_ports(asm):
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     run, assemble = source_case(work/'case.z80',work/'case.asm','z80')
+    for op in ('im 0','im 1','im 2','reti','retn','ld i,a','ld r,a','ld a,i','ld a,r'):
+        assert 'hardware port' in run(op+'\n',ok=False)
+    for op in ('neg','rld','rrd','in d,(c)','out (c),e','ld (1234h),bc','ld sp,(1234h)'):
+        width = 4 if '1234h' in op else 2
+        run(f'jr $+{width+2}\n{op}\nret\n')
+        run(f'{op}\nret\n','--emit=asm80',ok=False)
     compact = ('--target=cpm86','--emit=asm86','--model=compact')
     protected = 'org 100h\nld hl,{}\n{}\nld ix,(ptr)\njp (ix)\nnext: jp 0\nptr: dw next\nbuf: db 0\n'
+    for op in ('rrd','rld','ld (ptr),bc','ld (ptr+1),de','ld (ptr),sp','ld sp,(ptr)'):
+        assert 'compact layout' in run(protected.format('ptr',op),*compact,ok=False)
     writes = ['set 7,(hl)', 'res 0,(hl)'] + [op+' (hl)' for op in 'rlc rrc rl rr sla sra srl'.split()]
     for op in ('inc (hl)', 'dec (hl)', 'ld (hl),a', 'ld (hl),0'):
         for prefix in ('bit 0,(hl)', 'bit 7,b\nld a,1', 'ld a,(hl)'):
@@ -173,15 +214,18 @@ with tempfile.TemporaryDirectory() as directory:
     for target in ('msdos','cpm86'):
         _, build, execute = runner(work,target)
         for flavor in ('nasm','asm86','masm3','drasm86'):
-            for name, text in [('zword',words()),('zblock',blocks()),('zoffset',indexed),('zjump',jumps)]:
+            for name, text in [('zed',extended()),('zword',words()),('zblock',blocks()),('zoffset',indexed),('zjump',jumps)]:
                 build(name,text,flavor,'z80')
                 result = execute(name)
                 assert b'PASS' in result and b'FAIL' not in result, (target,flavor,name,result)
             build('zports',port_cases(),flavor,'z80')
+            build('zregio',register_ports(),flavor,'z80')
             if flavor == 'nasm':
+                build('zregio',register_ports(),flavor,'z80',patch=stub_register_ports)
+                assert b'PASS' in execute('zregio')
                 build('zstub',port_cases(),flavor,'z80',patch=stub_ports)
                 assert b'PASS' in execute('zstub')
             print(target,flavor,'Z80 blocks, words, offsets and jumps passed',flush=True)
-    for name, text in [('zblock',blocks()),('zoffset',indexed),('zjump',jumps)]:
+    for name, text in [('zed',extended()),('zblock',blocks()),('zoffset',indexed),('zjump',jumps)]:
         build(name,text,'asm86','z80',compact=True)
         assert b'PASS' in execute(name), name

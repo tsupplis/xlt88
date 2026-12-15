@@ -180,7 +180,8 @@ pair_use(const source_program_t *source, size_t i, const char *pair)
 			use.write_bytes = !strcmp(op, "stax");
 		} else if (symbol_equal(pair, "h")) {
 			int dest = symbol_equal(s->first, "m");
-			use.memory = dest || symbol_equal(s->second, "m") || !strcmp(op, "sphl");
+			use.memory = dest || symbol_equal(s->second, "m") || !strcmp(op, "sphl") ||
+			    !strcmp(op, "rld") || !strcmp(op, "rrd");
 			use.write_bytes = dest && (!strcmp(op, "mov") || !strcmp(op, "mvi") ||
 			    !strcmp(op, "inr") || !strcmp(op, "dcr"));
 		}
@@ -227,6 +228,7 @@ hl_write(const statement_t *s)
 {
 	const char *op = s->opcode;
 	if (s->index_reg) return 0;
+	if (!strcmp(op, "rld") || !strcmp(op, "rrd")) return 1;
 	if (!strcmp(op, "res") || !strcmp(op, "setbit"))
 		return !strcmp(s->second, "m");
 	if (!symbol_equal(s->first, "m")) return 0;
@@ -276,7 +278,8 @@ check_accesses(const source_program_t *source, const symbol_table_t *symbols,
 		const statement_t *s = &record->statement;
 		if (!strcmp(s->opcode, "end")) break;
 		if (((!strcmp(s->opcode, "lhld") && pair_use(source, i, "h").memory) ||
-		    (!strcmp(s->opcode, "ixread") && !plan->sites[i].jump_load)) &&
+		    (!strcmp(s->opcode, "ixread") && !plan->sites[i].jump_load) ||
+		    !strcmp(s->opcode, "rdpair")) &&
 		    code_word(source, symbols, plan->sections, i)) {
 			source_report(diagnostics, record, "compact layout: code pointer from DW cannot be dereferenced through DS");
 			return 0;
@@ -322,7 +325,7 @@ check_accesses(const source_program_t *source, const symbol_table_t *symbols,
 			text = s->second;
 			use = pair_use(source, i, s->first);
 		} else if (!strcmp(s->opcode, "sta")) use.write_bytes = 1;
-		else if (!strcmp(s->opcode, "shld") || !strcmp(s->opcode, "ixwrite")) use.write_bytes = 2;
+		else if (!strcmp(op, "shld") || !strcmp(op, "ixwrite") || !strcmp(op, "wrpair")) use.write_bytes = 2;
 		if (!use.write_bytes) continue;
 		long address = 0;
 		int known = symbols_eval(symbols, text, symbols->addresses[i], &address);
@@ -349,7 +352,8 @@ check_operand(const source_program_t *source, const symbol_table_t *symbols,
 	const char *op = s->opcode, *text = s->first;
 	int direct = !strcmp(op, "lda") || !strcmp(op, "sta") ||
 	    !strcmp(op, "lhld") || !strcmp(op, "shld") || !strcmp(op, "ixload") ||
-	    !strcmp(op, "ixread") || !strcmp(op, "ixwrite");
+	    !strcmp(op, "ixread") || !strcmp(op, "ixwrite") ||
+	    !strcmp(op, "rdpair") || !strcmp(op, "wrpair");
 	int transfer = flow_transfer(s);
 	int pair = !strcmp(op, "lxi");
 	int word = !strcmp(op, "dw");

@@ -51,6 +51,32 @@ with tempfile.TemporaryDirectory() as directory:
     for target in ('msdos','cpm86'):
         _, build, execute = runner(work,target)
         for flavor in ('nasm','asm86','masm3','drasm86'):
+            if target == 'msdos':
+                version = """ org 100h
+ lxi h,0ffffh
+ mvi b,255
+ mvi c,12
+ call 5
+ cpi 22h
+ jnz fail
+ mov a,l
+ cpi 22h
+ jnz fail
+ mov a,h
+ ora a
+ jnz fail
+ mov a,b
+ ora a
+ jnz fail
+ lxi d,ok
+ mvi c,9
+ call 5
+fail: jmp 0
+ok: db 'VERSION OK$'
+ end
+"""
+                build('version',version,flavor)
+                assert b'VERSION OK' in execute('version'), flavor
             if target == 'cpm86':
                 for text in vectors:
                     build('vector', text, flavor)

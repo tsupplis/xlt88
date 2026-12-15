@@ -52,6 +52,16 @@ bdos(const emitter_t *out, long function, unsigned long site)
 		returns_byte = 1;
 		service = "DOS console input status";
 		break;
+	case 12:
+		/* Report the CP/M interface targeted by the program. DOS 0Ch
+		 * would flush console input instead of returning a version. */
+		instruction(out, "mov", operand(operand_register, "bx"), value(operand_immediate, 0x22));
+		emit(out, output_comment, "CP/M 2.2 interface version", no_operand, no_operand);
+		emit(out, output_line_end, NULL, no_operand, no_operand);
+		instruction(out, "mov", operand(operand_register, "ch"), operand(operand_register, "bh"));
+		emit(out, output_line_end, NULL, no_operand, no_operand);
+		instruction(out, "mov", operand(operand_register, "al"), operand(operand_register, "bl"));
+		return 1;
 	case 14:
 		/* CP/M 2.2 defines no result for select disk. DOS returns its
 		 * drive count in AL; it is not a CP/M success/error status. */

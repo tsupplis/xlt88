@@ -7,9 +7,9 @@ listings, cross-checked against H86. This is not exhaustive equivalence proof.
 
 | Program | XLT86 instruction bytes | xlt88 | Difference |
 | --- | ---: | ---: | ---: |
-| VTL-2 | 1626 | 1642 | +16 |
-| WASH15, XLT86 explicit port | 1672 | 1798 | +126 |
-| DISK7, XLT86 explicit port | 3440 | 3733 | +293 |
+| VTL-2 | 1626 | 1624 | -2 |
+| WASH15, XLT86 explicit port | 1672 | 1766 | +94 |
+| DISK7, XLT86 explicit port | 3440 | 3677 | +237 |
 
 Raw XLT86 DISK7 is 3429 bytes. The xlt88 measurement includes the five
 automatic ES prefixes. Reference inputs remain unchanged. The reports
@@ -18,13 +18,13 @@ include instruction-family byte accounting, not just mnemonic counts.
 ### Flag-heavy diagnostic
 
 On identical normalized TST8080 input, CP/M-86 ASM86 instruction bytes
-fell from 2566 to 2206. Seventy-three calls share one auxiliary-carry
+fell from 2566 to 2206 and then to 2116 with shared transfers and shorter DAA. Seventy-three calls share one auxiliary-carry
 correction, saving 72 × 5 bytes. Normal calls still enter after the
 correction. Conditional calls qualify only when their skipped path can
-discard AC. The three application sizes above did not change.
+discard AC. Sharing the AC correction alone left the three applications unchanged.
 
 The XLT86 output with a manual stack-segment fix uses 1832 instruction
-bytes. The remaining difference is 374 bytes (20.4%). The unmodified
+bytes. The remaining difference is 284 bytes (15.5%). The unmodified
 XLT86 output failed the stack test. The xlt88 diagnostic ran successfully
 on both targets with all four emitters.
 
@@ -34,11 +34,15 @@ All xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.
 Columns show instruction bytes after each pass. The mixed-service change
 does not affect these three shared-body dispatchers.
 
-| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Words and flags | Loops and transfers | Deferred AC and flag reuse | PSW transfers | ES and word sequences | Total saved | Loaded span before → after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 1699 | 1690 | 1665 | 1660 | 1642 | 101 | 1936 → 1936 |
-| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 1826 | 1815 | 1806 | 1806 | 1798 | 153 | 3888 → 3744 |
-| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 3836 | 3819 | 3763 | 3750 | 3733 | 223 | 5456 → 5232 |
+| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Words and flags | Loops and transfers | Deferred AC and flag reuse | PSW transfers | ES and word sequences | Shared transfers | Total saved | Loaded span before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 1699 | 1690 | 1665 | 1660 | 1642 | 1624 | 119 | 1936 → 1936 |
+| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 1826 | 1815 | 1806 | 1806 | 1798 | 1766 | 185 | 3888 → 3712 |
+| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 3836 | 3819 | 3763 | 3750 | 3733 | 3677 | 279 | 5456 → 5168 |
+
+Sharing nearby returns and jump destinations saves 18, 32 and 56 bytes
+respectively. A jump via another jump adds a taken branch. VTL-2 has
+131 bytes of ORG padding against XLT86's 129. Both load spans are 1936 bytes.
 
 The ES and word pass saves 43 instruction bytes. Five operations between
 exchanges and ten direct loads into DE eliminate 40 bytes of XCHG. Two
@@ -154,8 +158,8 @@ The complete net instruction-byte difference can be accounted for as follows:
 | XCHG | -24 |
 | ADD/shift | +4 |
 | MOV | -88 |
-| Other, net | +47 |
-| Total | +16 |
+| Other, net | +29 |
+| Total | -2 |
 
 These are families, not independent semantic causes. For example, AND's
 8080 auxiliary-carry handling contributes to several rows. ASM86 inserts 68
@@ -342,15 +346,15 @@ net difference. Each cell gives xlt88 bytes minus XLT86 bytes.
 | LOOP | 0 | +4 | +2 |
 | DEC | 0 | -3 | -1 |
 | XCHG | -24 | -10 | -21 |
-| Conditional and unconditional jumps | +23 | +12 | +67 |
+| Conditional and unconditional jumps | +18 | -16 | +14 |
 | CALL and INT | 0 | +13 | +15 |
 | CLI and STI | 0 | -1 | -2 |
 | ADD, SHL, SHR, RCL and RCR | +4 | -9 | -3 |
 | CMP, AND and OR | +32 | +14 | +32 |
 | SUB and SBB | +4 | +4 | +8 |
-| RET | -11 | -3 | -20 |
+| RET | -24 | -7 | -23 |
 | XOR excluding AC inversions | -4 | -6 | -10 |
-| Total | +16 | +126 | +293 |
+| Total | -2 | +94 | +237 |
 
 VTL, WASH and DISK save 16, 10 and 18 register-copy bytes respectively.
 WASH has 21 extra immediate-load bytes and eight fewer MOV memory bytes.

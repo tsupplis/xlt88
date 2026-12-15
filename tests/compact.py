@@ -322,7 +322,8 @@ stack:
         (' jmp 0\nbytes: ds 65280', b'segment'),
         (' jmp 0\nbytes: ds 62800', b'segment'),
         (' jmp 0\nbytes: ds 62847', b'segment'),
-        (' jmp 0\n'+' daa\n'*1300, b'segment'),
+        # A DAA now takes 37-39 bytes. Keep the emitted code above 64 KiB.
+        (' jmp 0\n'+' daa\n'*1900, b'segment'),
         (' xthl\n ret', b'xthl'),
         (' pchl', b'pchl'),
     )):

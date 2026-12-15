@@ -114,7 +114,10 @@ transfer_state(const source_record_t *record, os_state_t out,
 	int r = reg_index(s->first), q = reg_index(s->second);
 	if (record->problem) out = unknown;
 	else if (!strcmp(op, "djnz")) out.reg[1] = constant(-1);
-	else if (!strcmp(op, "ixget") && r >= 0) out.reg[r] = constant(-1);
+	else if (one_of("ixget inreg", op) && r >= 0) out.reg[r] = constant(-1);
+	else if (!strcmp(op, "rdpair")) {
+		if (q == 1 || q == 3) out.reg[q] = out.reg[q+1] = constant(-1);
+	}
 	else if (one_of("setbit res rlc rrc rl rr sla sra srl", op) && s->zsize) {
 		int dst = one_of("setbit res", op) ? q : r;
 		if (dst >= 0) out.reg[dst] = constant(-1);
@@ -143,11 +146,11 @@ transfer_state(const source_record_t *record, os_state_t out,
 		if (s->first[0] == 'l' || s->first[0] == 'c') out.reg[2] = constant(-1);
 		if (s->first[0] == 'l') out.reg[3] = out.reg[4] = constant(-1);
 	} else if (one_of("lhld xthl dad adc16 sbc16", op)) out.reg[5] = out.reg[6] = constant(-1);
-	else if (one_of("exaf popaf lda ldax in add adc sub sbb ana xra ora adi aci sui sbi ani xri ori "
+	else if (one_of("neg rld rrd exaf popaf lda ldax in add adc sub sbb ana xra ora adi aci sui sbi ani xri ori "
 	    "rlc rrc ral rar daa cma", op)) {
 		out.reg[0] = !strcmp(op, "xra") && r == 0 ? constant(0) : constant(-1);
 	} else if (one_of("call cz cnz cc cnc cp cm cpe cpo rst", op)) out = unknown;
-	else if (!one_of("nop ixload ixread ixwrite ixstore iximm ixinc ixdec ixadd ixex ixpush ixpop ixsp "
+	else if (!one_of("nop wrpair outreg ixload ixread ixwrite ixstore iximm ixinc ixdec ixadd ixex ixpush ixpop ixsp "
 	    "bit pushaf inr dcr mov mvi lxi stax sta shld push cmp cpi stc cmc out di ei "
 	    "jmp jz jnz jc jnc jp jm jpe jpo ret rz rnz rc rnc rp rm rpe rpo "
 	    "pchl sphl hlt equ set", op) && *op)

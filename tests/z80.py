@@ -84,10 +84,10 @@ with tempfile.TemporaryDirectory() as directory:
         return out.read_bytes()
     assert normalize(0) == normalize(1)
     for op in ('LD A,(IX+128)', 'ld hl,(iy)', 'ld ix,bc', 'ld a,i', 'ld (hl),(hl)',
-               'ld bc,(item)', 'ld a,(bc+1)', 'ld a,b,c', 'ld a,', 'ret z,',
+               'ld bc,(de)', 'ld a,(bc+1)', 'ld a,b,c', 'ld a,', 'ret z,',
                'ld ,a', 'exx b', 'djnz', 'rlc af', 'bit 9,a', 'push sp',
                'pop af,hl', 'daa b', 'jp pe,', 'ret po,z', 'jr m,loop', 'cp',
-               'ldir a', 'in a,(c)', 'out (c),a', 'mov a,b', 'jp nz,(hl)',
+               'ldir a', 'in (hl),(c)', 'out (c),(hl)', 'mov a,b', 'jp nz,(hl)',
                'jp (ix+1)', 'add hl,a', 'call (hl)', 'call z,', 'add a,sp',
                'nop 1', 'rst 7', 'jp nz,loop,other', 'db 1 ! nop'):
         for options in ((), ('--emit=asm80',)):

@@ -602,77 +602,61 @@ shld(translation_t *ctx)
 static void
 daa(translation_t *ctx)
 {
-	note(ctx, "daa-scratch", !(ctx->live & reg_de), 2, ctx->live & reg_de ?
-	    "DE must survive decimal adjustment" : "DX available without a stack save");
+	/* A single ADD of 00/06/60/66 produces the required S,Z,P and AC.
+	 * High correction always sets C, even if the addition did not wrap.
+	 * With no high correction A <= 99h, so ADD always clears C. */
+	int save = (ctx->live & reg_e) != 0;
 	const int label = ctx->label_number++;
-
-	if (ctx->live & reg_de) {
+	note(ctx, "daa-scratch", !save, 2, save ?
+	    "E must survive decimal adjustment" : "DL available without a stack save");
+	if (save) {
 		instruction(ctx->out, "push", reg("dx"), no_operand);
 		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	}
-	instruction(ctx->out, "mov", reg("dl"), reg("al"));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "lahf", no_operand, no_operand);
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "mov", reg("dh"), reg("ah"));
+	instruction(ctx->out, "mov", reg("dl"), reg("al"));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "and", reg("dh"), value(operand_immediate, 17));
+	instruction(ctx->out, "and", reg("dl"), value(operand_immediate, 15));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "mov", reg("ah"), reg("al"));
+	instruction(ctx->out, "cmp", reg("dl"), value(operand_immediate, 9));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "and", reg("ah"), value(operand_immediate, 15));
+	instruction(ctx->out, "mov", reg("dl"), value(operand_immediate, 6));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "cmp", reg("ah"), value(operand_immediate, 9));
+	instruction(ctx->out, "ja", operand(operand_internal_label, "daa_high"), value(operand_immediate, label));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "ja", operand(operand_internal_label, "daa_low"), value(operand_immediate, label));
+	instruction(ctx->out, "test", reg("ah"), value(operand_immediate, 16));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "test", reg("dh"), value(operand_immediate, 16));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	/* The low adjustment is skipped when source AC is clear. */
 	if (ctx->inverted_ac) note(ctx, "daa-borrow", 1, 5, "test the inverse AF directly");
-	instruction(ctx->out, ctx->inverted_ac ? "jnz" : "jz",
+	instruction(ctx->out, ctx->inverted_ac ? "jz" : "jnz",
 	    operand(operand_internal_label, "daa_high"), value(operand_immediate, label));
 	ctx->inverted_ac = 0;
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	emit(ctx->out, output_internal_definition, "daa_low", value(operand_immediate, label), no_operand);
-	instruction(ctx->out, "add", reg("al"), value(operand_immediate, 6));
+	instruction(ctx->out, "mov", reg("dl"), value(operand_immediate, 0));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	emit(ctx->out, output_internal_definition, "daa_high", value(operand_immediate, label), no_operand);
-	instruction(ctx->out, "and", reg("dh"), value(operand_immediate, 1));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "cmp", reg("dl"), value(operand_immediate, 154));
+	instruction(ctx->out, "cmp", reg("al"), value(operand_immediate, 154));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	instruction(ctx->out, "jae", operand(operand_internal_label, "daa_add"), value(operand_immediate, label));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "test", reg("dh"), value(operand_immediate, 1));
+	instruction(ctx->out, "test", reg("ah"), value(operand_immediate, 1));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "jz", operand(operand_internal_label, "daa_flags"), value(operand_immediate, label));
+	instruction(ctx->out, "jz", operand(operand_internal_label, "daa_low"), value(operand_immediate, label));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 	emit(ctx->out, output_internal_definition, "daa_add", value(operand_immediate, label), no_operand);
-	instruction(ctx->out, "add", reg("al"), value(operand_immediate, 96));
+	instruction(ctx->out, "add", reg("dl"), value(operand_immediate, 96));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "mov", reg("dh"), value(operand_immediate, 1));
+	instruction(ctx->out, "add", reg("al"), reg("dl"));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	emit(ctx->out, output_internal_definition, "daa_flags", value(operand_immediate, label), no_operand);
-	instruction(ctx->out, "xor", reg("dl"), reg("al"));
+	instruction(ctx->out, "stc", no_operand, no_operand);
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "and", reg("dl"), value(operand_immediate, 16));
+	instruction(ctx->out, "jmp", operand(operand_internal_label, "daa_done"), value(operand_immediate, label));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "or", reg("dh"), reg("dl"));
+	emit(ctx->out, output_internal_definition, "daa_low", value(operand_immediate, label), no_operand);
+	instruction(ctx->out, "add", reg("al"), reg("dl"));
 	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "test", reg("al"), reg("al"));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "lahf", no_operand, no_operand);
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "and", reg("ah"), value(operand_immediate, 238));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "or", reg("ah"), reg("dh"));
-	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-	instruction(ctx->out, "sahf", no_operand, no_operand);
-	if (ctx->live & reg_de) {
-		emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		instruction(ctx->out, "pop", reg("dx"), no_operand);
-	}
+	emit(ctx->out, output_internal_definition, "daa_done", value(operand_immediate, label), no_operand);
+	if (save) instruction(ctx->out, "pop", reg("dx"), no_operand);
 }
 
 static void

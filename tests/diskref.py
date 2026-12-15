@@ -26,9 +26,9 @@ with tempfile.TemporaryDirectory() as directory:
     assert result.returncode == 1 and keep.read_text() == 'preserve', result.stderr
     assert 'needs a statically proven function' in result.stderr, result.stderr
     assert set(re.findall(r'BDOS function (\d+) needs a native port', result.stderr)) == {
-        '12', '27', '31', '32', '46'}, result.stderr
+        '27', '31', '32', '46'}, result.stderr
     report += ['DOS with --dos-sequential passes FCB analysis. One unproven selector '
-               'and BDOS 12, 27, 31, 32 and 46 prevent output.', '']
+               'and BDOS 27, 31, 32 and 46 prevent output.', '']
     files = work / 'files'
     files.mkdir()
     destination = work / 'dest'

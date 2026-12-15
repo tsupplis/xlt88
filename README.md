@@ -1,312 +1,143 @@
 # xlt88
 
-Native 8080 and [Z80 subset](inputs.md#z80-zilog-syntax) source translation
-to 8086/8088 for CP/M-86 1.1 and PC DOS 1.0.
-No CP/M emulator or universal compatibility runtime.
+xlt88 translates Intel 8080 and Zilog Z80 assembly into native 8086/8088
+assembly for PC DOS 1.0 and CP/M-86 1.1. The resulting program runs without
+a CP/M-80 emulator. Generated or self-modifying instructions require a manual port.
 
-Translation assumes **static code**. Self-modifying code, generated instructions
-and runtime patching of instruction operands require explicit native ports.
-Writable data and pointer tables are different: their addresses and uses must
-still be understood and relocated correctly.
+[Functionality](#functionality) | [Examples](#examples) | [Usage](#usage) | [Comparison](#xlt88-versus-xlt86) | [Tests](#tests)
 
-## Use
+## Functionality
+
+| Area | What xlt88 translates or produces | Limits and details |
+| --- | --- | --- |
+| 8080 | Byte and word operations, memory, stack, branches, calls, conditional returns, PSW and decimal adjust | RST 0 exits. RST 1-7 need monitor routines. Check native ports, interrupts and HALT on the target. |
+| [Z80](inputs.md#z80-zilog-syntax) | Zilog text, JR/DJNZ, IX/IY, alternate registers, bits, shifts, NEG, RLD/RRD, word loads and arithmetic, all 16 block operations, immediate and register I/O | IM, RETI, RETN and I/R transfers stop with a porting diagnostic. No Z80 binary input or device emulation. |
+| [Source dialects](inputs.md) | CP/M ASM, M80, MAC and RMAC. Macro expansion, includes, conditional assembly, repeats and local names vary by dialect. | Single module. No REL linking. |
+| [Addresses](labels.md) | Resolve expressions, numeric targets, labels, EQU, ORG, ALIGN and data pointers before native expansion | Transfers must land on instructions. Expanded code must fit fixed origins. |
+| [COM recovery](com.md) | Discover 8080 code, data, strings and pointer tables. Write an editable map and draft ASM80 source. | Experimental. Review the map before native translation. |
+| [CP/M-86](api.md) | 39/39 source BDOS functions have translations, including console, file, drive and user services | Review native structures, segment use and dynamic service numbers. |
+| [PC DOS](api.md) | 28/39 BDOS functions, including console, CP/M 2.2 version response, directory search, sequential and random file access | Checks file control blocks (FCBs). CP/M disk geometry, allocation and user areas need a port. |
+| [Memory layout](design.md#compact-memory-model) | Flat code and data, or separate code and data inferred from source or specified by RMAC sections | Compact requires CP/M-86, ASM86 and text input. Each group can occupy up to 63,056 bytes. |
+| Output | NASM, ASM86, MASM 3 and RASM-86 for either OS. Normalized ASM80 for source review and reuse. | ASM80 cannot represent Z80-only instructions. Legacy assembly uses CRLF and Ctrl-Z. |
+| [Optimization](design.md) | Track live registers and flags across calls, combine byte operations, shorten branches, share returns and service code | Listings and reports explain individual decisions. Shorter code can add a taken branch. |
+| [Symbol editing](labels.md) | Export and reuse preferred label and EQU names in JSON | Edit only `preferred_name`. The source must stay unchanged. |
+
+## Examples
+
+Eight flat builds cover four assemblers on each OS. **Assembled** means the
+toolchain accepted the output. **Ran** refers to the scenarios linked below.
+
+| Start here for | Source / reader | What to look for | Verified result or blocker |
+| --- | --- | --- | --- |
+| First program | [hello.asm](examples/hello.asm) / asm80 | Walk a string through HL, save HL across BDOS 2, print one character at a time | [Ran 8/8](tests/corpus.py). [COM recovery](com.md#com-regression-examples) needs no map edits. |
+| Zilog syntax | [sum.z80](examples/sum.z80) / z80 | Sum three bytes with JR NZ, store and reload A, conditionally call BDOS 9 | [Ran 8/8 and compact](tests/z80.py), prints `Z80 OK`. [Indexed and alternate registers](tests/z80ext.py) and [block operations and ports](tests/z80blk.py) have separate fixtures. |
+| CPU correctness | [tst8080.asm](examples/tst8080.asm) / asm80 | Arithmetic, flags, stack and conditional control flow | [Ran 8/8](tests/corpus.py), prints `CPU IS OPERATIONAL`. |
+| Interpreter and relocation | [vtl2.asm](examples/vtl2.asm) / asm80 | Fixed ORG, console, stored programs and multi-record scripts | [Source and reviewed COM ran 8/8](tests/vtlbench.py), plus compact source. COM needs one map edit. |
+| Directory and file operations | [wash15.asm](examples/wash15.asm) / m80 | Search, display, copy and replace files using CP/M FCBs | [CP/M-86](tests/wash.py) flat and compact. [DOS](tests/washfile.py) requires `--dos-sequential` for the tested scenarios. |
+| Macros and disk structures | [disk7.mac](examples/disk7.mac) / mac | Expand MAC, infer five ES reads, browse, report free space and copy across drives | [CP/M-86](tests/diskref.py) flat and compact. DOS still needs disk and user services. |
+| Threaded execution | [forth.asm](examples/forth.asm) / m80 | FIG-Forth dictionary, definitions and arithmetic | Assembled 8/8 unchanged. [Console port](tests/forth.py) runs definitions and BYE. Disk and printer need work. |
+| Machine-specific code | [balloon.asm](examples/balloon.asm) / asm80 | SOL-20 game and numeric transfers | Assembled 2/8, NASM only. Other assemblers require symbolic targets. Execution untested. |
+| Transfer diagnostics | [pilot.asm](examples/pilot.asm) / asm80 | Targets ASCAN and CO | Normalizes. Native translation rejects targets outside instruction boundaries. |
+| Operand diagnostics | [tinidisk.asm](examples/tinidisk.asm) / asm80 | Tiny BASIC source, line 1746 | Invalid 8080 operands block normalization and native output. |
+| Explicit code and data | [Compact fixtures](tests/compact.py) / rmac | Switch between CSEG and DSEG and resume each section | Checks section placement, references and group size limits. |
+| Label editing | [Naming fixture](tests/state.py) / asm80 | Export symbols, edit preferred names and translate again | Checks the saved names and normalized output. |
+| Native FCB examples | [copy-dos.asm](examples/copy-dos.asm), [copycpm.asm](examples/copycpm.asm) | Compare DOS and CP/M-86 sequential copies of 128-byte records | [Smoke tests](tests/smoke.sh) check contents, missing input and destination collisions. These are native NASM programs. |
+| Reference output | [VTL](examples/ref/vtl2.a86), [WASH](examples/ref/was15.a86), [DISK](examples/ref/disk7.a86) | Compare XLT86 output with translated programs | VTL is direct output. WASH and DISK include manual port edits. |
+| Historical edits | [test1.asm](examples/test1.asm), [test2.asm](examples/test2.asm), [test.dif](examples/test.dif) | Inspect changes between two native diagnostic listings | Reference material excluded from the input corpus. |
+
+## Usage
+
+Build with `make` and a C compiler. Run `./xlt88 [options] input output`.
+The default is ASM80 input, PC DOS and flat layout. Only the output suffix
+selects an assembler. Use `.a86` for ASM86, anything else for NASM, or override
+with `--emit`. Run `./xlt88 --help` for the option list.
 
 ```sh
 make
-./xlt88 --target=msdos --dialect=asm80 source.asm dos.asm
-nasm -f bin dos.asm -o dos.com
-./xlt88 --target=cpm86 --emit=asm86 source.asm cpm.a86
-cpm86_asm86 cpm
-cpm86_gencmd cpm 8080
-```
+# PC DOS, flat COM
+./xlt88 examples/hello.asm hello.asm
+nasm -f bin hello.asm -o hello.com
 
-Defaults: CP/M ASM (asm80) input and DOS target. Output `.a86` selects ASM86; `.asm` and
-other extensions select NASM. `--emit` overrides that choice. Input dialect
-and OS are never inferred from extensions. Use `./xlt88 --help` for all options.
-Readers: asm80, m80, mac, rmac, z80, com. Emitters: nasm, asm86, masm3, drasm86, asm80.
-For NASM CP/M output, assemble a flat binary then use bin2cmd to create a CMD.
-
-### Z80 source
-
-```sh
-./xlt88 --dialect=z80 --target=cpm86 examples/sum.z80 sum.a86
-./xlt88 --dialect=z80 --target=msdos examples/sum.z80 sum.asm
-```
-
-The [sample](examples/sum.z80) sums three bytes with a relative branch and
-prints `Z80 OK` through BDOS. Use explicit Zilog syntax and colon labels.
-Native output supports `JR`, `DJNZ`, IX/IY addressing and jumps, bit operations,
-shifts, alternate registers, 16-bit `ADC`/`SBC` and Z80 flag handling. All 16
-block transfer, search and I/O instructions are accepted. I/O uses native
-ports and requires compatible hardware. Z80 binary input remains unsupported.
-See the [accepted forms](inputs.md#z80-zilog-syntax).
-
-### Separate CP/M-86 code and data
-
-The default `--model=8080` keeps code and data together. Use
-`--model=compact` for text input targeting CP/M-86 with ASM86. Run GENCMD
-**without** its `8080` argument so the loader receives two groups.
-
-```sh
-./xlt88 --target=cpm86 --model=compact examples/hello.asm hello.a86
+# CP/M-86, flat CMD
+./xlt88 --target=cpm86 examples/hello.asm hello.a86
 cpm86_asm86 hello
-cpm86_gencmd hello
+cpm86_gencmd hello 8080
+
+# CP/M-86, compact CMD with separate code and data
+./xlt88 --target=cpm86 --model=compact examples/hello.asm split.a86
+cpm86_asm86 split
+cpm86_gencmd split
 ```
 
-Code starts at CS:0000h. Data starts at DS:0100h after the base page.
-Explicit RMAC CSEG/DSEG declarations take precedence. For unmarked
-source, instructions go to code and DB, DW and DS go to data. An optional
-initial ORG 100h sets the source origin. Later forward data origins can
-pin buffers to a page. ORG and ALIGN need constants independent of label
-placement. Each group is limited to 63,056 bytes,
-including padding, the data base page and a final initialized data byte.
-The combined size can exceed 64 KiB.
-
-The unchanged VTL-2, WASH15 and DISK7 sources run in compact mode in
-the application regression. Supported patterns include address-byte
-extraction, writable inline text with a fixed terminator, checked table dispatch and a
-local stack in DS. Unrecognized inline arguments, XTHL and PCHL uses
-stop translation. Review dynamically constructed pointers, writes through
-aliases and stack capacity before relying on a port.
-See the [layout contract and limits](design.md#compact-memory-model).
-
-The default DOS translation audits in-place file control blocks (FCBs).
-For reviewed sequential programs that manipulate their own CP/M FCBs,
-use separate DOS storage. For example, the unchanged WASH15 source builds with
-
-```sh
-./xlt88 --target=msdos --dos-sequential --dialect=m80 examples/wash15.asm wash.asm
-nasm -f bin wash.asm -o wash.com
-```
-
-This mode requires a review of DMA bounds, file lifetimes and CP/M-specific
-fields. See the [file service contract](api.md) before using it.
-
-MASM 3 and RASM-86 use the tested Microsoft LINK/EXE2BIN packaging path:
-
-```sh
-./xlt88 --emit=masm3 source.asm output.asm
-pcdev_masm3 'output.asm,output.obj;'
-pcdev_link2 'output.obj,output.exe;'
-pcdev_exe2bin output.exe output.com
-```
-
-For drasm86, generate output.a86 and run `pcdev_rasm86 output`, then LINK/EXE2BIN.
-CP/M packaging uses `bin2cmd output.com output.cmd`. Tested assemblers: ASM86
-1.1N2, MASM 3.00, RASM-86 1.4a; LINK 2.40. The no-STACK linker warning is expected.
-Legacy output uses CRLF + final Ctrl-Z; NASM uses LF. Fixed-origin expansion
-must fit. Legacy name collisions/invalid expressions fail before replacement.
-
-## Inspect optimizations
-
-```sh
-./xlt88 --dialect=m80 --target=cpm86 --opt-report examples/wash15.asm wash.a86 > wash.tsv
-```
-
-`--opt-report` writes tab-separated decisions to standard output. Assembly
-still goes to the requested file and warnings go to standard error. Use a
-separate report file. The option requires native output.
-
-Each row gives the expanded source record, decision, rule, estimated
-instruction bytes saved, reason, opcode, label and original location when
-available. Lowering decisions precede target optimizations, so records can
-appear more than once or out of order. For example, a word countdown can
-eliminate a four-byte zero test and then save another byte with `LOOP`.
-
-The final summary counts applied and skipped decisions. Estimates compare
-each rewrite with its local fallback. A skipped decision contributes zero.
-`?` indicates an unpriced rewrite, excluded from the byte sum. The sum
-does not predict the difference from a previous build, an assembler's
-final layout or a change in execution time. Check the exit status before
-using a report. Failed translations can produce partial output on stdout.
+| Task | Command or option |
+| --- | --- |
+| Choose input | `--dialect=asm80`, `m80`, `mac`, `rmac`, `z80` or `com` |
+| Choose native output | `--target=msdos` or `--target=cpm86` with `--emit=nasm`, `asm86`, `masm3` or `drasm86` |
+| Translate Z80 | `./xlt88 --dialect=z80 examples/sum.z80 sum.asm` |
+| Inspect macro expansion | `./xlt88 --dialect=mac --emit=asm80 examples/disk7.mac review.asm` |
+| Separate DOS FCB storage | `./xlt88 --dialect=m80 --dos-sequential examples/wash15.asm wash.asm`. Review [DMA bounds and file lifetimes](api.md) first. |
+| Rename symbols | Export with `--state-out=names.sym`, edit preferred names, rerun with `--state-in=names.sym` |
+| Recover a COM | `./xlt88 --dialect=com --emit=asm80 input.com draft.asm` writes `draft.map`. Exit 2 means review required. |
+| Apply a reviewed map | `./xlt88 --dialect=com --com-map=draft.map --target=cpm86 input.com out.a86`. Exit 0 means success, 1 means error. |
+| Package NASM for CP/M-86 | `nasm -f bin out.asm -o out.bin` then `bin2cmd out.bin out.cmd` |
+| Assemble MASM 3 or RASM-86 | `pcdev_masm3 'out.asm,out.obj;'` or `pcdev_rasm86 out` for `out.a86` |
+| Package either OBJ | `pcdev_link2 'out.obj,out.exe;'` then `pcdev_exe2bin out.exe out.com`. For CP/M-86 add `bin2cmd out.com out.cmd`. |
 
 ### Translation controls and listings
 
-```sh
-./xlt88 --trace-blocks --list-80 --list-86 examples/hello.asm hello.asm > hello.lst
-```
-
-These options apply to native output. Listings go to stdout. Run
-`--opt-report` separately to keep its tabular format intact.
-
 | Option | Inline | Effect |
 | --- | --- | --- |
-| `--trace-blocks` | `B` / `NOB` | Show basic blocks, predecessors, successors and register and flag liveness. |
-| `--list-80` | `80` / `NO80` | Show expanded source, original 8080 addresses and source locations. |
-| `--list-86` | `86` / `NO86` | Show numbered assembly lines from the selected emitter. |
-| `--short-jumps` / `--no-short-jumps` | `J` / `NOJ` | Enable or disable jump shortening and conversion to LOOP. The default is on. Assemblers may still shorten jumps. |
-| `--return-flags=mode` | `R` / `NOR` | `auto` infers caller needs by default. `all` keeps every flag live on return. `R` selects `unused` and `NOR` restores `auto`. |
+| `--trace-blocks` | `B` / `NOB` | Show control flow and live registers and flags. |
+| `--list-80` | `80` / `NO80` | List expanded source, original addresses and locations. |
+| `--list-86` | `86` / `NO86` | Match numbered assembly lines to source records. |
+| `--short-jumps` / `--no-short-jumps` | `J` / `NOJ` | Enable (default) or disable branch shortening and LOOP conversion. Assemblers may still shorten jumps. |
+| `--return-flags=auto`, `all`, `unused` | `R` / `NOR` | Infer caller needs by default or preserve all flags. R assumes unused flags, NOR restores auto. **Use unused only if every caller ignores returned flags.** |
+| `--opt-report` | none | Write a TSV of applied and skipped rewrites with local byte estimates. |
 
-**Use `unused` only when every affected caller ignores the returned flags.**
-An incorrect assumption can change program behavior. The translator warns
-when enabled. A conditional return still tests its condition and respects
-flags needed on the fall-through path.
-
-Enable `--directives` to apply standalone lines such as `;[B NOJ]` and
-`;[NOB J]` to the following source in expansion order. ASM80 also accepts
-column-one `[B NOJ]` lines. Directives stay in effect until changed, including
-across includes and macro expansions. Without this option, comment lines
-have no effect.
-
-In the listing, column two identifies the expanded record. A block row gives its
-first and last records. Edges refer to record numbers. A call's `next` is
-its continuation and `?` marks an unresolved local target. Live rows show
-the analysis use and kill masks and the values needed before and after each
-record. Assembly rows give the output line number in column three. Record
-zero covers generated setup and footer lines. A fused instruction can
-represent several source records.
-
-## Intermediate ASM80 (CP/M ASM)
-
-`--emit=asm80` emits normalized CP/M ASM source before CPU/OS lowering, with macro
-expansion and preferred names. Read it back using `--dialect=asm80`.
+Enable `--directives` for standalone lines such as `;[B NOJ]` and `;[NOB J]`.
+Settings persist across includes and macro expansions until changed.
+Run reports separately from listings. Both use stdout. Check exit status
+before using partial output. See [report fields](design.md#reading-reports-and-listings).
 
 ```sh
-./xlt88 --dialect=m80 --emit=asm80 source.m80 review.asm
-./xlt88 --dialect=mac --emit=asm80 source.mac review.asm
-./xlt88 --dialect=rmac --emit=asm80 source.asm review.asm
-./xlt88 --dialect=com --com-map=input.map --emit=asm80 input.com review.asm
+./xlt88 --trace-blocks --list-80 --list-86 examples/hello.asm hello.asm > hello.lst
+./xlt88 --dialect=m80 --target=cpm86 --opt-report examples/wash15.asm wash.a86 > wash.tsv
 ```
-
-## COM input
-
-```sh
-./xlt88 --dialect=com --emit=asm80 input.com recovered.asm
-# Review recovered.asm and recovered.map; resolve unknown regions and pointers.
-./xlt88 --dialect=com --com-map=recovered.map --target=cpm86 input.com output.a86
-```
-
-COM discovery feeds the normal selected emitter: one requested assembly output,
-plus the analysis map. Automatic COM recovery is **experimental**.
-Unreviewed recovery can be emitted only as ASM80 for inspection (exit **2**);
-Native emission is blocked (exit **1**) until a reviewed map is supplied.
-Exit 0 means reviewed-map/text translation succeeded; 1 means an error.
-Discovery follows register copies, stack saves and direct pointer spills.
-It can identify indirect entries, BDOS print strings and delimiter-based
-tables. HELLO runs with its generated map unchanged. VTL-2 needs one map
-edit to separate padding from storage. Both run on both targets with all
-four emitters. See [COM results and limits](com.md#com-regression-examples).
 
 ## xlt88 versus XLT86
 
-XLT86 offers more segment controls. xlt88 is
-stronger in integrated macro reading, DOS targeting and assembler choice.
-“Not provided” is different from “implemented but not yet usable”.
+| Capability | Digital Research XLT86 1.1 | xlt88 |
+| --- | --- | --- |
+| Input | 8080 source, macros expanded externally | 8080, built-in macro readers, Z80 subset and reviewed 8080 COM recovery |
+| Targets and assemblers | CP/M-86, ASM86 | CP/M-86 and PC DOS, four assemblers |
+| Segment control | C separates code and data. S follows source segments. Inline switches available. | Flat or compact per build. Compact infers placement or honors RMAC CSEG/DSEG. |
+| Optimization controls | Scoped jump and return-flag controls, block traces and listings | Same control categories plus a report explaining individual rewrites |
+| Repeatable renaming | No equivalent state file documented | Editable label and EQU naming state |
+| Compact applications | Generated all three application outputs. Execution unverified here. | VTL-2, WASH15 and DISK7 ran in compact mode. |
 
-| Area | XLT86 | xlt88 | Advantage / consequence |
-| --- | --- | --- | --- |
-| Optimization analysis | Global register/flag liveness | Byte-register and flag liveness, bounded direct-call summaries, branch shortening and targeted OS/FCB analyses | **XLT86: smaller instruction streams in the three measured cases**; semantic and speed superiority are not established |
-| Optimization controls and inspection | Block traces, listings, jump and return-flag controls | [Equivalent controls](#translation-controls-and-listings) plus `--opt-report` | Both support scoped directives. xlt88 also explains rewrites and estimates byte savings |
-| Memory models | Overlapping 8080 model, compact model and segment controls | Flat by default. CP/M-86 ASM86 can split explicit RMAC sections or infer code and data | Both support compact layouts. **XLT86** offers more segment controls |
-| Macro programs | Requires externally expanded macro/repeat source | Built-in M80/MAC/RMAC expansion within documented subsets | **xlt88**: fewer preparation steps; unsupported dialect semantics must fail |
-| DOS targeting | No DOS backend documented | 27/39 source BDOS functions mapped to DOS, including directory names and first-extent counts | **xlt88**: a capability XLT86 does not provide; incomplete coverage remains |
-| Assembler choice | ASM86 output | NASM, ASM86, MASM 3, RASM-86 | **xlt88**: four usable toolchains |
-| Editable naming state | No comparable round-trip state documented | Export/import preferred labels and EQU names for unchanged source | **xlt88** for repeatable renaming |
-| COM binaries | No binary-input reader documented | Automatic draft map/listing, then reviewed-map translation; difficult binaries remain unresolved | **xlt88 has a facility, not a closed solution**; native output requires a reviewed map |
-| CP/M-86 correctness | Native translation, with manual patches needed in two supplied ports | 39/39 documented lowerings, with native-structure/segment and application assumptions still requiring review | **No demonstrated general winner**; function counts do not prove semantic equivalence |
-| CPU correctness | Reference application behavior available | Extensive instruction/flag regression, with an identified emulator dependency | **No demonstrated winner** without running the same CPU suite against both |
-| Flat CP/M-86 applications | VTL-2 runs directly. WASH15 and DISK7 need manual patches | All three pass the reference scenarios. DISK7 infers five ES reads | Matching results on the tested scenarios |
-| Compact CP/M-86 applications | Compact output generated for all three. Execution unverified | Unchanged VTL-2, WASH15 and DISK7 sources pass the [compact tests](design.md#compact-memory-model), including a cross-drive copy | Only xlt88 has verified compact execution in this comparison |
+The [XLT86 guide](https://bitsavers.trailing-edge.com/pdf/digitalResearch/cpm/XLT86_Users_Guide_Sep81.pdf#page=17)
+describes the segment and optimization controls. The [comparison audit](compare.md)
+uses identical prepared ASM80 inputs and counts ASM86 instruction bytes in the
+flat CP/M-86 model. Smaller counts do not establish speed or correctness.
 
-XLT86 capabilities above come from its [1981 User's Guide](https://bitsavers.trailing-edge.com/pdf/digitalResearch/cpm/XLT86_Users_Guide_Sep81.pdf),
-sections 1–3; xlt88 claims come from current code and recorded tests. “Not
-documented” is limited to that version. VTL-2 checks expected result tokens,
-not exhaustive equivalence.
+| Program | XLT86 | xlt88 | Difference | Comparison conditions |
+| --- | ---: | ---: | ---: | --- |
+| VTL-2 | 1,626 | 1,624 | -2 | Both loaded spans are 1,936 bytes after ORG padding. |
+| WASH15 | 1,672 | 1,766 | +94 | XLT86 needs stack, interrupt and label-access edits. |
+| DISK7 | 3,440 | 3,677 | +237 | XLT86 needs stack setup and five ES edits. |
+| TST8080 | 1,832 | 2,116 | +284 | XLT86 needs a stack-segment fix to pass. |
 
-Fresh XLT86 1.1 measurements use identical prepared ASM80 inputs, the same
-ASM86 assembler and GENCMD 8080 model. The supplied patched references remain
-separate runtime oracles. Counts below are instruction bytes from assembler
-listings, cross-checked with initialized H86 byte totals; no timing claim is made.
+## Tests
 
-| Program | Fresh XLT86 instruction bytes | xlt88 instruction bytes | Runtime comparison / adjustments |
-| --- | ---: | ---: | --- |
-| VTL-2 | 1,626 | 1,642 | Console and script transcripts match. No reference port edits |
-| WASH15 | 1,672 | 1,798 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes. Raw output has two assembly errors |
-| DISK7 | 3,440 | 3,733 | Browsing, free-space and copying match. XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
+| Command | Coverage |
+| --- | --- |
+| `make corpus` | Unmodified ASM and MAC inputs. Executes HELLO and TST8080. Use `python3 tests/corpus.py corpus.md` for blocker details. |
+| `python3 tests/z80.py` | Shared encodings, relative branches and the Z80 example |
+| `python3 tests/cpufinal.py --quick` | 64 rotate cases per build. Omit `--quick` for 81,536 PCE checks. |
+| `make vtlbench` | Compare VTL-2 against XLT86. [WASH](tests/wash.py) and [DISK](tests/diskref.py) have separate drivers. |
+| `make test` | Full regression including the CPU matrix, 70,400 arithmetic checks and application scenarios |
 
-VTL-2 has 129 versus 113 bytes of ORG padding. Both loaded spans round to 1,936
-bytes despite the instruction difference. WASH15 and DISK7 each add 15 initialized
-and 149 reserved bytes in xlt88's BDOS reset adapter; this implements source OS
-behaviour and must not be counted as gratuitous optimizer overhead. Reports
-separate instruction/data/reserve/ORG bytes and rounded load spans. Raw XLT86
-uses 3,429 DISK7 instruction bytes before its explicit port edits.
-
-DISK7 preparation expands MAC through the normalized emitter, renames seven
-symbols, restores the conditional CLRSCR code label, defers RINGBASE EQU, removes
-END's operand and splits DB strings. Both translators receive those same bytes.
-Reports record common-input/raw-XLT86 hashes and all explicit target adjustments.
-
-The first optimization removes a redundant LAHF when AH already contains the
-canonical flag image restored by SAHF. It saves one instruction byte in VTL-2
-and two in DISK7; WASH15 is unchanged. No memory access or register width changes.
-A subsequent redundant SAHF removal saves one more VTL byte. The
-[textual difference audit](compare.md) accounts for the net byte gap and
-classifies flag, register, OS-adapter and native-port differences in all three.
-Sharing equivalent guarded CP/M-86 service bodies saves 19 WASH bytes while
-retaining the original selector checks and native fallback.
-
-On identical inputs VTL-2 saves 101 instruction bytes, WASH15 saves 153 and
-DISK7 saves 223 against the starting build. These figures include the cost
-of clearing observable auxiliary carry after OR and XOR. The return analysis
-removes two auxiliary-carry corrections in WASH15 and three in DISK7.
-Exact DW vectors retain all flags at their destinations. Other routines
-can now use their callers' requirements through loops and balanced saves.
-Paired byte operations can now use native word instructions. WASH15's
-SDEHL drops from 13 to 3 bytes because its callers need the word result
-and can discard A and the flags. Byte comparisons can share the final AC
-correction, and nearby CP/M-86 services can share an ES save. Compatible
-BDOS tail jumps can share a service and return. Word loads, stores and
-additions can operate directly on DE when surrounding exchanges cancel.
-The translator can defer auxiliary-carry correction until a loop exits,
-share it across returns and reuse saved flags across ordinary moves.
-Identical PSW restores can share a return sequence while retaining every
-stack transfer. VTL-2 now uses 36 LAHF and 36 SAHF instructions, with 32 of each in
-XLT86. Mixed BDOS dispatch chains save flags once across all selector tests.
-The [audit](compare.md) separates earlier adapter costs from these savings.
-
-These application comparisons **do not establish full register, memory or flag
-equivalence**. In particular, effects on both register halves, widened reads/writes,
-neighbouring bytes, odd addresses, fixed alignment and every observable 8080 flag
-(including auxiliary carry and PUSH PSW/DAA uses) remain constraints on optimization.
-Self-modifying/runtime-generated code is outside the automatic translation contract.
-A focused benchmark probe now checks `A=10h; SUI 1; PUSH PSW`: fresh XLT86
-1.1 produces accumulator/PSW `0F/16`, while the existing 8080 reference model
-expects `0F/06` and xlt88 matches it. This exposes an auxiliary-carry difference
-in that case; it is not a full comparative CPU validation. No optimization has
-been justified merely by XLT86 producing fewer bytes.
-The [executed sequence classification](compare.md) now adds six full-PSW
-witnesses, native register/memory/flag comparisons and fresh BDOS 6/13 probes.
-Both fresh translators also run a common 32-PSW test of nested calls, byte
-registers, stack balance and overlapping word stores. WASH and DISK reports
-include execution of the assembled stack setup with both incoming IF states.
-Run `python3 tests/xltseq.py --operands` to add one input for each of 96
-arithmetic and flag operation forms. Both translators matched all 96 result
-bytes. xlt88 matched 96 full PSWs and XLT86 matched 51 on those vectors.
-The script accepts an optional report path and the same XLT86 override.
-
-Reproduce using `tests/vtlbench.py`, `tests/wash.py` and `tests/diskref.py`, each
-with an optional report path. Their shared `tests/xltref.py` runs fresh translation
-through `cpm_xlt86` (`XLT86` overrides the wrapper path).
-
-## Tests and documentation
-
-`make` builds the translator from this directory with the system C toolchain.
-`make test` uses Python 3, emu2, pce-ibmpc, bin2cmd and the assembler tools above on PATH.
-Normalized-source and application comparisons also call `cpm_asm80` and
-`cpm_xlt86`. See tests/toolrun.py for overrides. `make corpus` inventories
-examples. `make vtlbench` compares VTL-2. To save a report, run
-`python3 tests/vtlbench.py vtlbench.md`.
-
-All 72 test commands passed in the December 2026 regression. The run included
-[151,936 checks](status.md#evidence-and-dependency) across the PCE CPU matrix
-(81,536) and the separate arithmetic suite (70,400).
-
-`python3 tests/cpufinal.py --quick` checks 64 RLC cases on each build.
-Omit `--quick` for the CPU matrix. Both commands and `make test` default to
-PCE for this matrix alone. Set `XLT_CPU_EMU=emu2` to reproduce the
-[rotate discrepancy](status.md). PCE runs in 8088 mode with no BIOS or disk image.
-The [test fixture](tests/pce8088.asm) handles only console output and exit.
-
-[Status and evidence](status.md) · [Architecture](design.md) ·
-[Source dialects](inputs.md) · [Annotated COM](com.md) ·
-[Labels/EQU state](labels.md) · [OS contracts](api.md).
+The full suite uses Python 3, emu2, pce-ibmpc, bin2cmd, the assembler tools
+above, cpm_asm80 and cpm_xlt86 on PATH. PCE uses a [local fixture](tests/pce8088.asm)
+without a BIOS or disk image. See [tool overrides](tests/toolrun.py),
+[test evidence and open issues](status.md) and [architecture](design.md).

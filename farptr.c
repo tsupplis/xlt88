@@ -57,6 +57,11 @@ step(const statement_t *s, mask_t bits)
 		return (bits & ~(dest | top)) | ((bits & top) ? dest : 0) | ((bits & dest) ? top : 0);
 	}
 	if (s->zsize) {
+		if (!strcmp(op, "rdpair"))
+			return !strcmp(s->second, "sp") ? bits & registers : bits & ~(mask_t)pair(s->second);
+		if (!strcmp(op, "wrpair") || !strcmp(op, "rld") || !strcmp(op, "rrd"))
+			return bits & registers;
+		if (!strcmp(op, "inreg")) return bits & ~dest;
 		if (!strcmp(op, "exx"))
 			return (bits & ~(pairs | alternate)) | ((bits & pairs) << 3) | ((bits & alternate) >> 3);
 		if (!strcmp(op, "ixload") || !strcmp(op, "ixread") || !strcmp(op, "ixadd"))

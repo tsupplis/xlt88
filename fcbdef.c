@@ -92,22 +92,32 @@ fcb_default_plan(const source_program_t *source, const symbol_table_t *symbols,
 		const char *op = stmt->opcode;
 		long value;
 		int reg = pair(stmt->first);
+		int read_word = !strcmp(op, "lhld") || !strcmp(op, "rdpair");
+		int word = read_word || !strcmp(op, "shld") || !strcmp(op, "wrpair");
+		int rotate_memory = !strcmp(op, "rld") || !strcmp(op, "rrd");
 		if (fcb_entry(source, i)) forget(bytes);
 		*problem = "explicit default-FCB metadata access needs field translation";
-		if ((!strcmp(op, "lda") || !strcmp(op, "sta") ||
-		    !strcmp(op, "lhld") || !strcmp(op, "shld")) &&
+		if ((!strcmp(op, "lda") || !strcmp(op, "sta") || word) &&
 		    symbols_eval(symbols, stmt->first, -1, &value) &&
-		    field(value, !strcmp(op, "lhld") || !strcmp(op, "shld") ? 2 : 1)) {
+		    field(value, word ? 2 : 1)) {
 			/* Direct reads of R0..R2 retain their CP/M meaning for the
 			 * native 128-byte-record FCB. Writes are still diagnosed. */
 			if (!((!strcmp(op, "lda") && value >= 0x7d && value <= 0x7f) ||
-			    (!strcmp(op, "lhld") && value >= 0x7d && value <= 0x7e))) return -1;
+			    (read_word && value >= 0x7d && value <= 0x7e))) return -1;
 		}
-		if ((symbol_equal(stmt->first, "m") || symbol_equal(stmt->second, "m")) &&
+		if ((rotate_memory || symbol_equal(stmt->first, "m") || symbol_equal(stmt->second, "m")) &&
 		    field(pair_value(bytes, 2), 1)) return -1;
 		if ((!strcmp(op, "ldax") || !strcmp(op, "stax")) && reg >= 0 &&
 		    field(pair_value(bytes, reg), 1)) return -1;
-		if (!strcmp(op, "lxi") && reg >= 0) {
+		/* These Z80 operations start with R but do not return. */
+		if (rotate_memory) continue;
+		if (!strcmp(op, "rdpair")) {
+			int dest = pair(stmt->second);
+			if (dest >= 0) set_pair(bytes, dest, -1);
+		} else if (!strcmp(op, "inreg")) {
+			int dest = byte_register(stmt->first);
+			if (dest >= 0) bytes[dest] = -1;
+		} else if (!strcmp(op, "lxi") && reg >= 0) {
 			set_pair(bytes, reg, symbols_eval(symbols, stmt->second, -1, &value) ? value & 65535 : -1);
 			if (field(pair_value(bytes, reg), 1)) return -1;
 		} else if ((!strcmp(op, "inx") || !strcmp(op, "dcx")) && reg >= 0) {

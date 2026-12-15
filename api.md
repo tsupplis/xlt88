@@ -24,7 +24,7 @@ References
 | 7, 8 | Get/set IOBYTE | Native calls; four emitters assemble, routing-state execution unverified | Port device selection explicitly |
 | 10 | Buffered input | Implemented; empty/full-capacity input and guard byte tested | Native AH=0Ah buffer adapter for capacities 0..254; count/data copied back without CR; capacity 255 reports an error and exits; native editing/completion policy |
 | 11 | Input status | Implemented; native status result | Implemented via AH=0Bh, result copied to A and L |
-| 12 | BDOS version | Implemented | Port the version-dependent branch explicitly |
+| 12 | BDOS version | Implemented | Reports CP/M 2.2 compatibility (A=L=22h, B=H=0). This does not query the DOS version. |
 | 13 | Reset disks | Native reset/select A/DMA/search sequence; execution tested | Native reset/select A/DMA/search sequence; execution tested |
 | 14 | Select drive | Implemented via native function 14 | Implemented via AH=0Eh; native drive count is not a CP/M status |
 | 15, 16, 22 | Open/close/create | Implemented | Audited private or first-default FCB; safe create probe |
@@ -87,7 +87,7 @@ names. Copying an open FCB does not duplicate its native state. RC and
 allocation entries are not maintained. This mode does not audit arbitrary
 subroutine accesses or prove dynamic DMA bounds. WASH15 exercises these
 contracts in `tests/washfile.py`. DISK7 still needs a port for its disk
-structures, version, user areas, free space and one dynamic selector.
+structures, user areas, free space and one dynamic selector.
 
 DOS search uses a private FCB and DTA. Function 26 updates the saved DMA
 offset and 13 restores 0080h and cancels the search. Only slot zero is written

@@ -137,6 +137,9 @@ indexed(statement_t *s, operand_t arg)
 static const char *
 load(statement_t *s, operand_t a, operand_t b)
 {
+	if ((symbol_equal(a.text, "a") && (symbol_equal(b.text, "i") || symbol_equal(b.text, "r"))) ||
+	    (symbol_equal(b.text, "a") && (symbol_equal(a.text, "i") || symbol_equal(a.text, "r"))))
+		return "Z80 interrupt vector and refresh registers require a hardware port";
 	if (!a.indirect && (s->index_reg = index_name(a.text))) {
 		if (!expression(b.text)) return invalid;
 		return native(s, 4, b.indirect ? "ixread" : "ixload", b.text, "");
@@ -169,6 +172,8 @@ load(statement_t *s, operand_t a, operand_t b)
 		}
 		if (symbol_equal(reg.text, "hl") && expression(mem.text))
 			return set(s, a.indirect ? "shld" : "lhld", mem.text, "");
+		if (reg.pair && expression(mem.text))
+			return native(s, 4, a.indirect ? "wrpair" : "rdpair", mem.text, reg.pair);
 		return invalid;
 	}
 	if ((a.byte || a.pair) && expression(b.text))
@@ -238,6 +243,13 @@ z80_translate(statement_t *s)
 	if (!strcmp(op, "org") || !strcmp(op, "equ") || !strcmp(op, "ds") ||
 	    !strcmp(op, "align") || !strcmp(op, "end"))
 		return !*s->second && (*s->first || !strcmp(op, "end")) ? NULL : invalid;
+	if (!strcmp(op, "im") || !strcmp(op, "reti") || !strcmp(op, "retn"))
+		return "Z80 interrupt modes and interrupt returns require a hardware port";
+	if (!strcmp(op, "neg") || !strcmp(op, "rld") || !strcmp(op, "rrd")) {
+		if (*s->first) return invalid;
+		s->zsize = 2;
+		return NULL;
+	}
 	/* Keep CPI distinct from the 8080 immediate compare used for CP n. */
 	for (size_t i = 0; i < sizeof(blocks)/sizeof(*blocks); ++i)
 		if (!strcmp(op, blocks[i]))
@@ -341,6 +353,8 @@ z80_translate(statement_t *s)
 	if (!strcmp(op, "in") || !strcmp(op, "out")) {
 		int in = !strcmp(op, "in");
 		operand_t port = in ? b : a, reg = in ? a : b;
+		if (port.indirect && symbol_equal(port.text, "c") && reg.byte && !reg.indirect)
+			return native(s, 2, in ? "inreg" : "outreg", reg.byte, "");
 		if (!reg.byte || strcmp(reg.byte, "a") || !port.indirect || !expression(port.text))
 			return invalid;
 		return set(s, in ? "in" : "out", port.text, "");
