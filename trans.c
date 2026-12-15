@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "trans.h"
+#include "z80emit.h"
 #include "osrecog.h"
 #include "flags.h"
 #include "flow.h"
@@ -38,6 +39,7 @@ typedef struct translation {
 	unsigned long source_line;
 	const source_record_t *record;
 	int errors;
+	int z80; /* Native extensions require Z80 flag semantics throughout. */
 	int label_number;
 	int origin_seen;
 	long target_origin;
@@ -230,6 +232,7 @@ static size_t
 window(const translation_t *ctx, const statement_t **items, size_t *lines, size_t count)
 {
 	size_t n = 0;
+	if (ctx->z80) return 0;
 	for (size_t i = ctx->source_line - 1; i < ctx->source->count && n < count; ++i) {
 		const source_record_t *r = &ctx->source->records[i];
 		const source_binding_t *b = &ctx->source->bindings[i];
@@ -463,7 +466,7 @@ byte_loop(translation_t *ctx)
 static void
 mvi(translation_t *ctx)
 {
-	if (byte_loop(ctx)) return;
+	if (!ctx->z80 && byte_loop(ctx)) return;
 	instruction(ctx->out, "mov", register_operand(ctx->statement.first, 0), expr(ctx, ctx->statement.second));
 }
 
@@ -1569,6 +1572,25 @@ jmp(translation_t *ctx)
 	transfer(ctx, 1);
 }
 
+/* DEC must leave both the taken and fall-through flag images intact. */
+static void
+djnz(translation_t *ctx)
+{
+	int done = ctx->label_number++;
+	instruction(ctx->out, "lahf", no_operand, no_operand);
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	instruction(ctx->out, "dec", reg("ch"), no_operand);
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	instruction(ctx->out, "jz", operand(operand_internal_label, NULL), value(operand_immediate, done));
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	instruction(ctx->out, "sahf", no_operand, no_operand);
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	jmp(ctx);
+	emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+	emit(ctx->out, output_internal_definition, NULL, value(operand_immediate, done), no_operand);
+	instruction(ctx->out, "sahf", no_operand, no_operand);
+}
+
 static void
 rnz(translation_t *ctx)
 {
@@ -2114,7 +2136,21 @@ translate(translation_t *ctx)
 		    value(operand_immediate, strcmp(ctx->statement.opcode, "equ") != 0), no_operand);
 	}
 
-	if (ctx->statement.opcode[0] != '\0') {
+	if (ctx->statement.index_reg && *ctx->statement.second) {
+		long offset;
+		if (!symbols_constant(ctx->symbols, ctx->statement.second, &offset) ||
+		    offset < -128 || offset > 127) {
+			diagnose(ctx, "unresolved or out-of-range Z80 index displacement: ", ctx->statement.second);
+			return;
+		}
+		ctx->statement.displacement = (signed char)offset;
+	}
+	if (ctx->statement.zsize && !strcmp(ctx->statement.opcode, "djnz"))
+		djnz(ctx);
+	else if (ctx->z80 && z80_emit(ctx->out, &ctx->statement, ctx->source_line,
+	    register_operand, expr(ctx, ctx->statement.first), ctx->far_read, ctx->target)) {
+		/* Native extension emitted. */
+	} else if (ctx->statement.opcode[0] != '\0') {
 		for (i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
 			if (!strcmp(ctx->statement.opcode, tab[i].op80)) {
 				tab[i].cb(ctx);
@@ -2166,6 +2202,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	for (i = 0; i < program->count; ++i) {
 		const statement_t *stmt = &program->records[i].statement;
 		if (!strcmp(stmt->opcode, "org")) ctx->last_origin = i;
+		if (stmt->zsize && strcmp(stmt->opcode, "djnz")) ctx->z80 = 1;
 		bindings[i].address = bindings[i].target = -1;
 		if (flow_transfer(stmt)) {
 			bind_transfer(program, symbols, bindings, i);
@@ -2208,6 +2245,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	ctx->live_before = entry;
 	ctx->redundant = redundant;
 	emit(ctx->out, output_header, backend->name, no_operand, no_operand);
+	if (ctx->z80 && !target->compact) z80_storage(ctx->out, 0);
 	ctx->service = backend->bdos;
 	if (fcbs.slots) backend->prepare_sequential(ctx->out, fcbs.slots);
 	if (backend->prepare) {
@@ -2224,6 +2262,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 			if (ctx->inverted_ac) repair_ac(ctx, 1);
 			target->source_line = 0;
 			emit(ctx->out, output_data_segment, NULL, no_operand, no_operand);
+			if (ctx->z80) z80_storage(ctx->out, 1);
 			/* Keep service storage before user data. Programs often
 			 * use the end of their final DS as a free-memory pointer. */
 			for (size_t j = 0; j < program->count; ++j)

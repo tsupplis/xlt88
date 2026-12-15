@@ -49,9 +49,70 @@ def distinct_es(assembly):
     return result
 
 
+def z80_pointer(assembly):
+    # Give BDOS 31 a deterministic ES:BX result one paragraph past DS:BX.
+    result, count = re.subn(r'(?im)^([ \t]*int[ \t]+.*)$',
+                            r'\1\n mov ax,ds\n inc ax\n mov es,ax\n mov bx,$buf',
+                            assembly, count=1)
+    assert count == 1
+    return result
+
+
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     _, build, execute = runner(work, 'cpm86')
+    for middle, expected in (
+            ('nop', b'E'), ('bit 0,(hl)', b'E'), ('bit 0,b', b'E'), ('ld ix,1234', b'E'),
+            ('exx\nexx', b'E'), ('exx\nld hl,buf\nexx', b'E'),
+            ('exx\nld hl,buf\nexx\nexx', b'D'),
+            ('ex de,hl\nexx\nld de,buf\nexx\nex de,hl', b'E'),
+            ('push hl\npop ix\npush ix\npop hl', b'E'),
+            ('push hl\npop iy\ninc iy\ndec iy\npush iy\npop hl', b'E'),
+            ('push hl\npop ix\nld ix,buf\npush ix\npop hl', b'D'),
+            ('push hl\npop ix\nld hl,buf\npush ix\npop hl', b'E'),
+            ('push hl\npop iy\nld iy,(word)\npush iy\npop hl', b'D'),
+            ('push hl\npop ix\nld hl,buf\npush hl\nex (sp),ix\npop hl', b'E'),
+            ('push hl\npop iy\nld ix,buf\npush ix\npop hl', b'D'),
+            ('ld ix,buf\npush hl\nex (sp),ix\npop hl', b'D'),
+            ('ld ix,buf\npush hl\nex (sp),ix\npop hl\npush ix\npop hl', b'E'),
+            ('rlc a', b'E'), ('set 0,c', b'E'), ('ld iy,buf\nld a,(iy)', b'E'),
+            ('push hl\npush af\npop af\npop hl', b'E'), ('ld hl,buf', b'D'),
+            ('ld ix,buf\nld l,(ix+1)', b'D'), ('exx\nld hl,buf', b'D')):
+        text = f"""org 100h
+ld c,31
+call 5
+{middle}
+ld e,(hl)
+ld c,2
+call 5
+jp 0
+align 256
+buf: db 'D',0,'00000000000000E'
+word: dw buf
+end
+"""
+        build('zfar', text, 'nasm', 'z80', patch=z80_pointer)
+        result = execute('zfar').strip()
+        assert result == expected, (middle, result, expected)
+    for index in ('ix','iy'):
+        for setup, expected in (('ld hl,buf', b'E'), (f'ld {index},buf', b'D')):
+            text = f"""org 100h
+ld c,31
+call 5
+push hl
+pop {index}
+{setup}
+dec {index}
+ld e,({index}+1)
+ld c,2
+call 5
+jp 0
+buf: db 'D000000000000000E'
+end
+"""
+            build('zindex', text, 'nasm', 'z80', patch=z80_pointer)
+            result = execute('zindex').strip()
+            assert result == expected, (index, setup, result, expected)
     setup = ' xra a\n adi 1\n mov e,a\n xchg\n inx h\n'
     for middle, saves in (('', 1), (setup, 1), ('entry: nop\n', 2), (' push h\n', 2),
                           (' mov b,m\n', 2), (' sphl\n', 2), ('entry:\n', 2),

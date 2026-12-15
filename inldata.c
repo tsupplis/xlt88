@@ -233,7 +233,7 @@ dispatch(const source_program_t *p, const symbol_table_t *symbols,
 	return 0;
 }
 
-/* PCHL can consume a literal code label or a single DW code pointer.
+/* PCHL and JP (IX/IY) can consume a code label or a single DW code pointer.
  * The jump must be reachable only through that load. */
 static int
 loaded_jump(const source_program_t *p, const symbol_table_t *symbols,
@@ -246,9 +246,12 @@ loaded_jump(const source_program_t *p, const symbol_table_t *symbols,
 		--i;
 	} while (!*p->records[i].statement.opcode);
 	const statement_t *load = &p->records[i].statement;
+	char index = p->records[jump].statement.index_reg;
+	if (load->index_reg != index) return 0;
 	const char *name;
-	if (match(load, "lxi", "h", NULL)) name = load->second;
-	else if (match(load, "lhld", NULL, "")) {
+	if (index && match(load, "ixload", NULL, "")) name = load->first;
+	else if (!index && match(load, "lxi", "h", NULL)) name = load->second;
+	else if (match(load, index ? "ixread" : "lhld", NULL, "")) {
 		const symbol_t *ptr = symbol_find(symbols, load->first);
 		if (!ptr || ptr->is_equ || sections[ptr->line-1] != section_data) return 0;
 		const statement_t *word = &p->records[ptr->line-1].statement;

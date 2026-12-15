@@ -58,7 +58,7 @@ target_byte_bound(const output_t *event)
 			static const char *const known[] = {
 				"mov", "add", "adc", "sub", "sbb", "cmp", "inc", "dec",
 				"and", "or", "xor", "test", "xchg", "push", "pop", "pushf", "popf",
-				"lahf", "sahf", "shl", "shr", "rol", "ror", "rcl", "rcr",
+				"lahf", "sahf", "shl", "shr", "sar", "rol", "ror", "rcl", "rcr",
 				"call", "jmp", "ret", "int", "in", "out", "nop", "hlt",
 				"cli", "sti", "clc", "stc", "cmc", "not", "daa"
 			};
@@ -73,6 +73,7 @@ target_byte_bound(const output_t *event)
 			int indirect = !mem->expression && (same(mem->text, "bx") ||
 			    same(mem->text, "si") || same(mem->text, "di"));
 			int bytes = indirect ? 2 + !!mem->use_es : 5;
+			if (indirect && mem->value) bytes += 2;
 			if (other->kind != operand_register) bytes += mem->kind == operand_byte_memory ? 1 : 2;
 			return bytes;
 		}
@@ -86,7 +87,7 @@ target_byte_bound(const output_t *event)
 		     !strcmp(first->text, "bp") || !strcmp(first->text, "sp"))) return 1;
 		if (!strcmp(op, "inc") || !strcmp(op, "dec") || !strcmp(op, "xchg") ||
 		    !strcmp(op, "not") || !strcmp(op, "int") || !strcmp(op, "in") || !strcmp(op, "out")) return 2;
-		if (!strcmp(op, "shl") || !strcmp(op, "shr") || !strcmp(op, "rol") ||
+		if (!strcmp(op, "shl") || !strcmp(op, "shr") || !strcmp(op, "sar") || !strcmp(op, "rol") ||
 		    !strcmp(op, "ror") || !strcmp(op, "rcl") || !strcmp(op, "rcr"))
 			return second->kind == operand_immediate && second->value == 1 ? 2 : 3;
 		if (!strcmp(op, "add") || !strcmp(op, "adc") || !strcmp(op, "sub") ||

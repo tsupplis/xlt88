@@ -19,7 +19,8 @@ is immutable and may be lowered independently for both OS targets.
 
 | Module / entry | Contract |
 | --- | --- |
-| dialect/m80/mac/rmac: source_read | Borrow stream/path; expand into owned source_program_t |
+| dialect/m80/mac/rmac/z80: source_read | Borrow stream/path and build owned source records. Zilog instructions retain original source widths through layout. |
+| z80emit | Lower native Z80 extensions to target events. PF carries P/V and AF carries H. The private DS bank holds IX, IY, alternate pairs, N and scratch space. |
 | comread: com_read / com_analyze | Reviewed-map decoding / draft discovery; borrowed streams, owned source records |
 | comhint | Bounded literal/register/stack hints; candidate discovery only, never native execution |
 | symbols/state/layout | Shared names, EQU trees, source addresses and validated state |
@@ -265,7 +266,10 @@ The original records and 8080 flow bindings remain available to analysis.
   address per entry. Its zero-key sentinel, scan branches and code labels
   are checked before retaining XTHL/RET dispatch. PCHL also accepts an
   immediately preceding LXI H with a code label or LHLD from a named
-  DW code pointer. The translator collects those targets before checking
+  DW code pointer. Z80 JP (IX) and JP (IY) require the equivalent load
+  into the same index register. With protected data present, compact mode
+  rejects block transfers and block input because their writes may alias it.
+  The translator collects those targets before checking
   for branches into the middle of a dispatcher or an inline reader.
 * Both the original 8080 layout and the final data offsets are checked
   for stores to command keys, jump pointers and message terminators.

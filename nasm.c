@@ -69,9 +69,10 @@ write_operand(FILE *out, const operand_t *value)
 			expression(out, value);
 		else
 			fputs(value->text, out);
+		if (!value->expression && value->value) fprintf(out, "%+ld", value->value);
 		fputc(']', out);
 		break;
-	case operand_internal_label: break;
+	case operand_internal_label: internal_label(out, value->text, value->value); break;
 	}
 }
 

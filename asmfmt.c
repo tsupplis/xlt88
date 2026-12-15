@@ -126,6 +126,7 @@ write_operand(asm_context_t *ctx, const operand_t *item)
 			if (item->use_es && !ctx->masm) fputs("es:", out);
 			if (item->kind == operand_byte_memory) fputs("byte ptr ", out);
 			if (item->use_es && ctx->masm) fputs("es:", out);
+			if (item->value) fprintf(out, "(%ld)", item->value);
 			fputc('[', out);
 			fputs(item->text, out); fputc(']', out);
 		}

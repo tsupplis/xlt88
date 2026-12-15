@@ -6,6 +6,7 @@ CLOSED applies to the documented contract; reopen for defects or agreed scope.
 | --- | --- |
 | Parser → translator → emitter | CLOSED modular interfaces |
 | ASM80 / M80 / MAC | CLOSED source subsets; inputs.md |
+| Z80 input | PARTIAL. [Zilog text subset](inputs.md#z80-zilog-syntax) includes IX/IY jumps and named offsets, word ADC/SBC and all 16 block instructions. Register-port I/O, I/R and interrupt modes remain open. |
 | RMAC | CLOSED single-module contract; no REL linking |
 | Compact CP/M-86 CMD | ASM86 text input with explicit RMAC sections or inferred code/data. VTL-2, WASH15 and DISK7 pass the [documented compact scenarios](design.md#compact-memory-model). |
 | 8080 instructions | CLOSED native translation; RST 0 exits, RST 1–7 require monitor ports |
@@ -23,6 +24,19 @@ Internal representation cleanup is maintenance, not an open functional feature.
 IN/OUT/DI/EI/HLT have native instruction checks, not hardware-equivalence proof.
 
 ## Evidence and dependency
+
+The [Z80 regression](tests/z80.py) checks 235 shared instruction encodings
+against expected bytes using CP/M ASM. It also checks all five JR forms and
+displacement limits. The [sum example](examples/sum.z80) passes on both targets
+with all four emitters and on compact CP/M-86 with ASM86.
+The [extension test](tests/z80ext.py) exercises indexed memory and stack
+access, loops, bits and alternate registers on the same nine builds. It
+also checks 31 accumulator/flag vectors on each of the eight flat builds.
+The [block test](tests/z80blk.py) executes transfers, searches, word arithmetic,
+named offsets and indirect jumps on all eight flat builds. Compact ASM86 runs
+the transfer, search, offset and jump fixtures. All eight flat builds assemble
+block I/O. NASM runs on both targets use simulated ports to check counters,
+addresses, data and flags. Physical device behavior is unverified.
 
 After the ES and word sequence optimizations, PCE in 8088 mode passed 81,536 CPU
 checks. The separate arithmetic suite passed all 70,400 cases.

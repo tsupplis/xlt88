@@ -1,6 +1,7 @@
 # xlt88
 
-Native 8080-to-8086/8088 source translation for CP/M-86 1.1 and PC DOS 1.0.
+Native 8080 and [Z80 subset](inputs.md#z80-zilog-syntax) source translation
+to 8086/8088 for CP/M-86 1.1 and PC DOS 1.0.
 No CP/M emulator or universal compatibility runtime.
 
 Translation assumes **static code**. Self-modifying code, generated instructions
@@ -22,8 +23,23 @@ cpm86_gencmd cpm 8080
 Defaults: CP/M ASM (asm80) input and DOS target. Output `.a86` selects ASM86; `.asm` and
 other extensions select NASM. `--emit` overrides that choice. Input dialect
 and OS are never inferred from extensions. Use `./xlt88 --help` for all options.
-Readers: asm80, m80, mac, rmac, com. Emitters: nasm, asm86, masm3, drasm86, asm80.
+Readers: asm80, m80, mac, rmac, z80, com. Emitters: nasm, asm86, masm3, drasm86, asm80.
 For NASM CP/M output, assemble a flat binary then use bin2cmd to create a CMD.
+
+### Z80 source
+
+```sh
+./xlt88 --dialect=z80 --target=cpm86 examples/sum.z80 sum.a86
+./xlt88 --dialect=z80 --target=msdos examples/sum.z80 sum.asm
+```
+
+The [sample](examples/sum.z80) sums three bytes with a relative branch and
+prints `Z80 OK` through BDOS. Use explicit Zilog syntax and colon labels.
+Native output supports `JR`, `DJNZ`, IX/IY addressing and jumps, bit operations,
+shifts, alternate registers, 16-bit `ADC`/`SBC` and Z80 flag handling. All 16
+block transfer, search and I/O instructions are accepted. I/O uses native
+ports and requires compatible hardware. Z80 binary input remains unsupported.
+See the [accepted forms](inputs.md#z80-zilog-syntax).
 
 ### Separate CP/M-86 code and data
 

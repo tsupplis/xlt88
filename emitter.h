@@ -11,7 +11,7 @@ typedef enum operand_kind {
 typedef struct operand {
 	operand_kind_t kind;
 	const char *text;
-	long value;
+	long value; /* Signed displacement for register-indirect memory. */
 	expr_resolve_t resolve;
 	void *symbols;
 	expr_t *expression;

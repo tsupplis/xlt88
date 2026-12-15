@@ -1,0 +1,30 @@
+.Z80
+ORG 100h
+bdos EQU 5
+; Sum three bytes and print the result of the check through CP/M BDOS.
+LD HL,bytes
+LD B,3
+XOR A
+again: ADD A,(HL)
+INC HL
+DEC B
+JR NZ,again
+CP 12
+JP NZ,bad
+LD (cell),A
+LD A,(cell)
+SUB 12
+CALL Z,print
+JP 0
+bad: LD DE,error
+CALL show
+JP 0
+print: LD DE,msg
+show: LD C,9
+CALL bdos
+RET
+bytes: DEFB 3,4,5
+cell: DEFS 1
+msg: DB 'Z80 OK$'
+error: DB 'FAILED$'
+END

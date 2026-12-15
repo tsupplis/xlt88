@@ -63,6 +63,8 @@ effects(const statement_t *stmt)
 {
 	const char *op = stmt->opcode, *arg = stmt->first;
 	unsigned use = 0, kill = 0;
+	/* Alternate banks and indexed memory have no 8080 alias model. */
+	if (stmt->zsize) return (effects_t){live_all, 0};
 	if (!strcmp(op, "mov") || !strcmp(op, "mvi")) {
 		kill = byte_mask(arg);
 		if (same_name(arg, "m")) use = reg_hl;
@@ -116,7 +118,7 @@ static int
 stack_neutral(const statement_t *stmt)
 {
 	const char *op = stmt->opcode;
-	if (!strcmp(op, "push") || !strcmp(op, "pop") || !strcmp(op, "xthl") ||
+	if (stmt->zsize || !strcmp(op, "push") || !strcmp(op, "pop") || !strcmp(op, "xthl") ||
 	    !strcmp(op, "sphl") || !strcmp(op, "sta") || !strcmp(op, "shld") ||
 	    !strcmp(op, "stax")) return 0;
 	if ((!strcmp(op, "mov") || !strcmp(op, "mvi") || !strcmp(op, "inr") ||
@@ -129,6 +131,7 @@ stack_neutral(const statement_t *stmt)
 static unsigned char
 tested_flag(const char *op)
 {
+	if (!strcmp(op, "djnz")) return reg_b;
 	const char *condition = op + 1;
 	if (!strcmp(condition, "z") || !strcmp(condition, "nz")) return flag_zero;
 	if (!strcmp(condition, "c") || !strcmp(condition, "nc")) return flag_carry;
@@ -344,6 +347,7 @@ copy_plan(const source_program_t *source, const flow_graph_t *graph, effects_t *
 			const statement_t *s = &source->records[i].statement;
 			if (!in[i].reached) in[i] = empty;
 			copies_t out = in[i];
+			if (!strcmp(s->opcode, "djnz")) forget(&out, reg_b);
 			if (node->kind == flow_branch && node->target >= 0)
 				changed |= merge_copies(&in[node->target], out);
 			else if (node->kind == flow_call) {
@@ -487,7 +491,7 @@ register_analysis(const source_program_t *source, unsigned short **after,
 		effects_t e = node.kind == flow_next ? effects(stmt) : (effects_t){0};
 		if ((node.kind == flow_return || node.kind == flow_branch || node.kind == flow_call) &&
 		    node.conditional) e.use |= tested_flag(stmt->opcode);
-		if (!strcmp(stmt->opcode, "pchl")) e.use |= reg_hl;
+		if (!strcmp(stmt->opcode, "pchl") && !stmt->index_reg) e.use |= reg_hl;
 		trace[i] = (live_record_t){node, e.use, e.kill, before[i], result[i]};
 	}
 	free(paths);

@@ -176,6 +176,8 @@ source_size(const statement_t *stmt, const symbol_table_t *table, long pc)
 {
 	const char *op = stmt->opcode;
 	long value;
+	if (stmt->zsize) return stmt->zsize;
+	if (stmt->relative) return 2;
 	if (!*op || !strcmp(op, "equ") || !strcmp(op, "end")) return 0;
 	if (!strcmp(op, "ds"))
 		return symbols_eval(table, stmt->first, pc, &value) && value >= 0 && value <= 65536 ? value : -1;

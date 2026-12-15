@@ -89,6 +89,13 @@ symbols_build(const source_program_t *source, symbol_table_t *table, FILE *diagn
 			fingerprint_text(table, line);
 		}
 		fingerprint_text(table, stmt->label);
+		if (stmt->zsize) {
+			char encoding[32];
+			snprintf(encoding, sizeof(encoding), "Z80/%u/%d/%d",
+			    (unsigned)stmt->zsize, stmt->index_reg, stmt->displacement);
+			fingerprint_text(table, encoding);
+		}
+		if (stmt->relative) fingerprint_text(table, "JR");
 		fingerprint_text(table, stmt->opcode);
 		fingerprint_text(table, stmt->first);
 		fingerprint_text(table, stmt->second);
@@ -115,7 +122,19 @@ symbols_build(const source_program_t *source, symbol_table_t *table, FILE *diagn
 		item->is_equ = !strcmp(stmt->opcode, "equ");
 		item->line = record->line;
 	}
-	return symbols_layout(source, table, diagnostics);
+	if (!symbols_layout(source, table, diagnostics)) return 0;
+	/* Relative displacements are measured from the next original instruction. */
+	for (i = 0; i < source->count; ++i) {
+		const source_record_t *record = &source->records[i];
+		long pc = table->addresses[i], dest;
+		if (record->statement.relative && (pc < 0 ||
+		    !symbols_eval(table, record->statement.first, pc, &dest) ||
+		    dest < pc + 2 - 128 || dest > pc + 2 + 127)) {
+			source_report(diagnostics, record, "unresolved or out-of-range Z80 relative target");
+			return 0;
+		}
+	}
+	return 1;
 }
 
 void

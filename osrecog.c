@@ -113,7 +113,12 @@ transfer_state(const source_record_t *record, os_state_t out,
 	os_state_t unknown = { .reached = 1 };
 	int r = reg_index(s->first), q = reg_index(s->second);
 	if (record->problem) out = unknown;
-	else if (!strcmp(op, "lda") && load.count) out.reg[0] = load;
+	else if (!strcmp(op, "djnz")) out.reg[1] = constant(-1);
+	else if (!strcmp(op, "ixget") && r >= 0) out.reg[r] = constant(-1);
+	else if (one_of("setbit res rlc rrc rl rr sla sra srl", op) && s->zsize) {
+		int dst = one_of("setbit res", op) ? q : r;
+		if (dst >= 0) out.reg[dst] = constant(-1);
+	} else if (!strcmp(op, "lda") && load.count) out.reg[0] = load;
 	else if (!strcmp(op, "mvi") && r >= 0) out.reg[r] = constant(resolve(symbols, s->second));
 	else if (!strcmp(op, "mov") && r >= 0) out.reg[r] = q >= 0 ? out.reg[q] : constant(-1);
 	else if (!strcmp(op, "lxi") && (r == 1 || r == 3 || r == 5)) {
@@ -133,12 +138,17 @@ transfer_state(const source_record_t *record, os_state_t out,
 		t = out.reg[4];
 		out.reg[4] = out.reg[6];
 		out.reg[6] = t;
-	} else if (one_of("lhld xthl dad", op)) out.reg[5] = out.reg[6] = constant(-1);
-	else if (one_of("lda ldax in add adc sub sbb ana xra ora adi aci sui sbi ani xri ori "
+	} else if (!strcmp(op, "block")) {
+		out.reg[1] = out.reg[5] = out.reg[6] = constant(-1);
+		if (s->first[0] == 'l' || s->first[0] == 'c') out.reg[2] = constant(-1);
+		if (s->first[0] == 'l') out.reg[3] = out.reg[4] = constant(-1);
+	} else if (one_of("lhld xthl dad adc16 sbc16", op)) out.reg[5] = out.reg[6] = constant(-1);
+	else if (one_of("exaf popaf lda ldax in add adc sub sbb ana xra ora adi aci sui sbi ani xri ori "
 	    "rlc rrc ral rar daa cma", op)) {
 		out.reg[0] = !strcmp(op, "xra") && r == 0 ? constant(0) : constant(-1);
 	} else if (one_of("call cz cnz cc cnc cp cm cpe cpo rst", op)) out = unknown;
-	else if (!one_of("nop mov mvi lxi stax sta shld push cmp cpi stc cmc out di ei "
+	else if (!one_of("nop ixload ixread ixwrite ixstore iximm ixinc ixdec ixadd ixex ixpush ixpop ixsp "
+	    "bit pushaf inr dcr mov mvi lxi stax sta shld push cmp cpi stc cmc out di ei "
 	    "jmp jz jnz jc jnc jp jm jpe jpo ret rz rnz rc rnc rp rm rpe rpo "
 	    "pchl sphl hlt equ set", op) && *op)
 		out = unknown;
@@ -158,7 +168,7 @@ seed_states(const source_program_t *program, resolve_value_t resolve,
 	for (size_t i = 0; i < n; ++i) {
 		const statement_t *s = &program->records[i].statement;
 		edges[i] = -1;
-		if (one_of("jmp jz jnz jc jnc jp jm jpe jpo call cz cnz cc cnc cp cm cpe cpo", s->opcode)) {
+		if (one_of("djnz jmp jz jnz jc jnc jp jm jpe jpo call cz cnz cc cnc cp cm cpe cpo", s->opcode)) {
 			long address = program->bindings ? program->bindings[i].address : resolve(symbols, s->first);
 			edges[i] = program->bindings ? program->bindings[i].target :
 			    branch_record(program, s->first, resolve, symbols);

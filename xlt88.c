@@ -99,19 +99,20 @@ usage(FILE *out)
 	    "\nExamples:\n"
 	    "  xlt88 --target=cpm86 source.asm output.a86\n"
 	    "  xlt88 --target=msdos source.asm output.asm\n"
+	    "  xlt88 --dialect=z80 --target=cpm86 examples/sum.z80 sum.a86\n"
 	    "  xlt88 --dialect=mac --emit=asm80 source.mac review.asm\n"
 	    "\nOptions:\n"
 	    "  --target=msdos|cpm86                  Operating system (default: msdos)\n"
 	    "  --model=8080|compact                 Flat (default) or split CP/M-86 ASM86 output\n"
 	    "  --dos-sequential                     Separate DOS FCBs for reviewed sequential I/O\n"
-	    "  --dialect=asm80|m80|mac|rmac|com      Input reader (default: asm80, CP/M ASM)\n"
+	    "  --dialect=asm80|m80|mac|rmac|z80|com  Input reader (default: asm80, CP/M ASM)\n"
 	    "  --emit=nasm|asm86|masm3|drasm86|asm80  Override output assembler\n"
 	    "  --state-in=names.sym                 Read preferred symbol names\n"
 	    "  --state-out=names.sym                Write symbol naming state\n"
 	    "  --com-map=layout.map                 COM code/data/pointer annotations\n"
 	    "  --opt-report                         Explain native optimizations on stdout\n"
 	    "  --trace-blocks                       Show control flow and register/flag liveness\n"
-	    "  --list-80                            List expanded source and 8080 addresses\n"
+	    "  --list-80                            List expanded source and original addresses\n"
 	    "  --list-86                            List assembly with source record numbers\n"
 	    "  --[no-]short-jumps                   Enable (default) or disable jump shortening\n"
 	    "  --return-flags=auto|all|unused       Infer (default), preserve or assume unused\n"
@@ -194,6 +195,7 @@ main(int argc, char *argv[])
 		else if (!strcmp(argv[arg], "--model=compact")) target_program.compact = 1;
 		else if (!strcmp(argv[arg], "--dos-sequential")) sequential = 1;
 		else if (!strcmp(argv[arg], "--dialect=asm80")) { dialect = &asm80_dialect; binary = 0; }
+		else if (!strcmp(argv[arg], "--dialect=z80")) { dialect = &z80_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=m80")) { dialect = &m80_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=mac")) { dialect = &mac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=rmac")) { dialect = &rmac_dialect; binary = 0; }

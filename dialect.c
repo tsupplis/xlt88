@@ -67,9 +67,12 @@ conditional_label(const char *word, const char *following, const char *operand)
 	return label;
 }
 
+enum syntax { asm80, m80_source, m80_operation, rmac_source, zilog };
+
 static const char *
-parse_statement(const char *line, statement_t *stmt, int m80)
+parse_statement(const char *line, statement_t *stmt, enum syntax mode)
 {
+	int z80 = mode == zilog, m80 = mode != asm80 && !z80;
 	const char *start, *p = line, *comma = NULL;
 	char quote = '\0';
 	size_t i;
@@ -99,10 +102,12 @@ parse_statement(const char *line, statement_t *stmt, int m80)
 			while (*end && !space(*end) && *end != ';') ++end;
 			copy_token(following, after, end);
 			for (i = 0; following[i]; ++i) following[i] = tolower((unsigned char)following[i]);
-			label = *p == ':' || (m80 && in_list("equ macro set", following)) ||
-			    (m80 == 1 && start == line && conditional_label(token, following, after)) ||
+			if (z80)
+				label = *p == ':' || !strcmp(following, "equ");
+			else label = *p == ':' || (m80 && in_list("equ macro set", following)) ||
+			    (mode == m80_source && start == line && conditional_label(token, following, after)) ||
 			    (start == line && *start && *start != ';' &&
-			    (!m80 || (m80 != 2 && !known_operation(token))));
+			    (!m80 || (mode != m80_operation && !known_operation(token))));
 		}
 		if (label) {
 			copy_token(stmt->label, start, p);
@@ -120,10 +125,10 @@ parse_statement(const char *line, statement_t *stmt, int m80)
 		stmt->opcode[i] = tolower((unsigned char)stmt->opcode[i]);
 
 	if (m80) {
-		if (!strcmp(stmt->opcode, ".z80")) return "M80 Z80 mode is unsupported; use 8080 source";
+		if (!strcmp(stmt->opcode, ".z80")) return "M80 mode switching is unsupported; use --dialect=z80 for plain Zilog source";
 		if (in_list("if1 if2", stmt->opcode))
 			return "M80 conditional assembly is not implemented";
-		if (m80 != 3 && in_list("aseg cseg dseg common public extrn entry name .phase .dephase", stmt->opcode))
+		if (mode != rmac_source && in_list("aseg cseg dseg common public extrn entry name .phase .dephase", stmt->opcode))
 			return "M80 relocation/module directives are not implemented";
 		if (in_list("title subttl page .list .xlist .8080", stmt->opcode)) {
 			if (stmt->label[0]) return "label on M80 listing or mode directive is unsupported";
@@ -152,12 +157,17 @@ parse_statement(const char *line, statement_t *stmt, int m80)
 			else if (literal && *p == '!') {
 				if (!p[1]) return "dangling ! in macro argument";
 				++p; arg_start = 0;
+			} else if (z80 && !strcmp(stmt->opcode, "ex") && *p == '\'' &&
+			    p > start && (p[-1] == 'F' || p[-1] == 'f')) {
+				/* The prime in AF' is part of the register name. */
 			} else if (*p == '\'' || *p == '"') { quote = *p; arg_start = 0; }
 			else if (literal && *p == '<' && (angle || arg_start)) { ++angle; arg_start = 0; }
 			else if (literal && *p == '>' && angle) --angle;
 			else if (*p == ';' && !angle) break;
 			else if (*p == '!' && !literal) return "split instructions at ! before translation";
 			else if (*p == ',' && !angle) {
+				if (z80 && comma && !in_list("db dw defb defw", stmt->opcode))
+					return "too many Z80 operands";
 				if (!comma) comma = p;
 				arg_start = 1;
 			} else if (!space(*p)) arg_start = 0;
@@ -166,6 +176,10 @@ parse_statement(const char *line, statement_t *stmt, int m80)
 	if (quote != '\0')
 		return "unterminated quoted operand";
 
+	if (z80 && in_list("defb defw defs", stmt->opcode)) {
+		stmt->opcode[1] = stmt->opcode[3];
+		stmt->opcode[2] = 0;
+	}
 	/* Data declarations pass their complete initializer list to NASM. */
 	if (comma != NULL && strcmp(stmt->opcode, "db") &&
 	    strcmp(stmt->opcode, "dw") &&
@@ -175,17 +189,18 @@ parse_statement(const char *line, statement_t *stmt, int m80)
 		while (space(*comma))
 			++comma;
 		copy_token(stmt->second, comma, p);
+		if (z80 && (!*stmt->first || !*stmt->second)) return "missing Z80 operand";
 	} else {
 		copy_token(stmt->first, start, p);
 	}
 	strcpy(stmt->comment, p);
-	return NULL;
+	return z80 ? z80_translate(stmt) : NULL;
 }
 
 /* Read CP/M text without counting CRLF twice. A record remains one physical
  * line, preserving the source-index/line association used by current passes. */
 static int
-read_source(FILE *in, source_program_t *program, int m80)
+read_source(FILE *in, source_program_t *program, enum syntax mode)
 {
 	size_t capacity = 0;
 	int ended = 0;
@@ -224,8 +239,8 @@ read_source(FILE *in, source_program_t *program, int m80)
 		record->line = ++program->count;
 		record->origin_line = record->line;
 		strcpy(record->text, line);
-		record->problem = problem ? problem : parse_statement(line, &record->statement, m80);
-		if (!m80 && !record->problem && !strcmp(record->statement.opcode, "end")) break;
+		record->problem = problem ? problem : parse_statement(line, &record->statement, mode);
+		if ((mode == asm80 || mode == zilog) && !record->problem && !strcmp(record->statement.opcode, "end")) break;
 	}
 	return !ferror(in);
 }
@@ -233,25 +248,31 @@ read_source(FILE *in, source_program_t *program, int m80)
 static int
 read_asm80(FILE *in, source_program_t *program)
 {
-	return read_source(in, program, 0);
+	return read_source(in, program, asm80);
+}
+
+static int
+read_z80(FILE *in, source_program_t *program)
+{
+	return read_source(in, program, zilog);
 }
 
 const char *
 m80_statement(const char *text, statement_t *statement, int operation)
 {
-	return parse_statement(text, statement, operation ? 2 : 1);
+	return parse_statement(text, statement, operation ? m80_operation : m80_source);
 }
 
 const char *
 rmac_statement(const char *text, statement_t *statement)
 {
-	return parse_statement(text, statement, 3);
+	return parse_statement(text, statement, rmac_source);
 }
 
 int
 m80_raw_read(FILE *in, source_program_t *program)
 {
-	return read_source(in, program, 1);
+	return read_source(in, program, m80_source);
 }
 
 static int
@@ -260,6 +281,7 @@ read_m80(FILE *in, source_program_t *program)
 	return m80_read_file(in, NULL, program);
 }
 
+const dialect_t z80_dialect = { "z80", read_z80 };
 const dialect_t asm80_dialect = { "asm80", read_asm80 };
 const dialect_t m80_dialect = { "m80", read_m80 };
 
@@ -326,7 +348,7 @@ source_read(const dialect_t *dialect, FILE *in, const char *path, source_program
 	if (result) {
 		for (size_t i = 0; i < program->count; ++i) {
 			source_record_t *record = &program->records[i];
-			if (!record->problem) record->problem = instruction_operands(&record->statement);
+			if (!record->problem && !record->statement.zsize) record->problem = instruction_operands(&record->statement);
 		}
 	}
 	return result;

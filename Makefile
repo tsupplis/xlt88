@@ -1,5 +1,5 @@
 PROG =	xlt88
-OBJS = listing.o comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
+OBJS = listing.o comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o z80.o z80emit.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
 	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o compact.o inldata.o
 PYTHON = python3
 
@@ -13,7 +13,7 @@ xlt88.o trans.o msdos.o cpm86.o: backend.h
 xlt88.o trans.o: trans.h
 
 reset.o conbuf.o shrink.o xlt88.o trans.o emitter.o target.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o: emitter.h
-xlt88.o trans.o dialect.o norm8080.o osrecog.o: dialect.h
+xlt88.o trans.o dialect.o z80.o norm8080.o osrecog.o: dialect.h
 trans.o osrecog.o fcb.o: osrecog.h
 
 clean:
@@ -25,8 +25,8 @@ tests/iface: tests/iface.c ${OBJS}
 tests/expr: tests/expr.c expr.o expr.h
 	${CC} ${CFLAGS} -I. ${LDFLAGS} -o $@ tests/expr.c expr.o
 
-tests/readers: tests/readers.c dialect.o mexpr.o macro.o m80.o mac.o rmac.o symbols.o layout.o expr.o dialect.h
-	${CC} ${CFLAGS} -I. ${LDFLAGS} -o $@ tests/readers.c dialect.o mexpr.o macro.o m80.o mac.o rmac.o symbols.o layout.o expr.o
+tests/readers: tests/readers.c dialect.o z80.o mexpr.o macro.o m80.o mac.o rmac.o symbols.o layout.o expr.o dialect.h
+	${CC} ${CFLAGS} -I. ${LDFLAGS} -o $@ tests/readers.c dialect.o z80.o mexpr.o macro.o m80.o mac.o rmac.o symbols.o layout.o expr.o
 
 test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog tests/flags tests/fcbaddr
 	./tests/iface
@@ -51,6 +51,9 @@ test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog te
 	${PYTHON} tests/bdosall.py
 	${PYTHON} tests/allreset.py
 	${PYTHON} tests/readers.py
+	${PYTHON} tests/z80.py
+	${PYTHON} tests/z80ext.py
+	${PYTHON} tests/z80blk.py
 	${PYTHON} tests/mac.py
 	${PYTHON} tests/rmac.py
 	${PYTHON} tests/compact.py
@@ -138,7 +141,10 @@ corpus: ${PROG}
 
 .PHONY: corpus
 
-dialect.o: expr.h
+dialect.o z80.o: expr.h
+z80.o: symbols.h
+z80emit.o trans.o: z80emit.h
+z80emit.o: dialect.h emitter.h backend.h expr.h
 
 osrecog.o: symbols.h
 

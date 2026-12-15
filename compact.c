@@ -172,6 +172,9 @@ pair_use(const source_program_t *source, size_t i, const char *pair)
 				use.offset -= 2;
 				use.write_bytes = 2;
 			}
+		} else if (!strcmp(op, "block")) {
+			use.memory = symbol_equal(pair, "h") ||
+			    (s->first[0] == 'l' && symbol_equal(pair, "d"));
 		} else if ((!strcmp(op, "ldax") || !strcmp(op, "stax")) && symbol_equal(s->first, pair)) {
 			use.memory = 1;
 			use.write_bytes = !strcmp(op, "stax");
@@ -217,6 +220,23 @@ code_word(const source_program_t *source, const symbol_table_t *symbols,
 	return 0;
 }
 
+/* Z80 bit operations put (HL) in operand two. Other writes use operand
+ * one. Indexed operations also use the internal M spelling but not HL. */
+static int
+hl_write(const statement_t *s)
+{
+	const char *op = s->opcode;
+	if (s->index_reg) return 0;
+	if (!strcmp(op, "res") || !strcmp(op, "setbit"))
+		return !strcmp(s->second, "m");
+	if (!symbol_equal(s->first, "m")) return 0;
+	if (!strcmp(op, "mov") || !strcmp(op, "mvi") || !strcmp(op, "inr") || !strcmp(op, "dcr"))
+		return 1;
+	return s->zsize && (!strcmp(op, "rlc") || !strcmp(op, "rrc") ||
+	    !strcmp(op, "rl") || !strcmp(op, "rr") || !strcmp(op, "sla") ||
+	    !strcmp(op, "sra") || !strcmp(op, "srl"));
+}
+
 /* A gap between data declarations can disappear when code moves to CS.
  * Check the original contract and the actual DS layout independently. */
 static int
@@ -242,23 +262,67 @@ check_accesses(const source_program_t *source, const symbol_table_t *symbols,
 		for (long at = first; at <= last; ++at) guarded[at/8] |= 1u << (at%8);
 		guards = 1;
 	}
+	/* Native Z80 extensions require a proven destination. Existing 8080
+	 * applications also use computed buffers outside the literal tracker. */
+	int native_z80 = 0;
+	for (size_t i = 0; guards && i < source->count; ++i) {
+		const statement_t *s = &source->records[i].statement;
+		if (!strcmp(s->opcode, "end")) break;
+		if (s->zsize) { native_z80 = 1; break; }
+	}
+	long hl = -1;
 	for (size_t i = 0; i < source->count; ++i) {
 		const source_record_t *record = &source->records[i];
 		const statement_t *s = &record->statement;
 		if (!strcmp(s->opcode, "end")) break;
-		if (!strcmp(s->opcode, "lhld") && pair_use(source, i, "h").memory &&
+		if (((!strcmp(s->opcode, "lhld") && pair_use(source, i, "h").memory) ||
+		    (!strcmp(s->opcode, "ixread") && !plan->sites[i].jump_load)) &&
 		    code_word(source, symbols, plan->sections, i)) {
 			source_report(diagnostics, record, "compact layout: code pointer from DW cannot be dereferenced through DS");
 			return 0;
 		}
 		if (!guards) continue;
+		const char *op = s->opcode;
+		/* Check at the write, so an intervening test or an unknown entry
+		 * cannot bypass protection. Only straight-line offsets are proven. */
+		const source_binding_t *b = &source->bindings[i];
+		if (*s->label || b->internal || b->indirect_entry || b->opaque_entry ||
+		    plan->sites[i].jump_entry) hl = -1;
+		if (hl_write(s)) {
+			if (hl < 0 ? native_z80 : (guarded[hl/8] & (1u << (hl%8)))) {
+				source_report(diagnostics, record, "compact layout: cannot exclude an (HL) write to protected data");
+				return 0;
+			}
+		} else if (!strcmp(op, "lxi") && symbol_equal(s->first, "h")) {
+			if (!symbols_eval(symbols, s->second, symbols->addresses[i], &hl) ||
+			    hl < 0 || hl > 65535) hl = -1;
+		} else if ((!strcmp(op, "inx") || !strcmp(op, "dcx")) && hl >= 0) {
+			if (symbol_equal(s->first, "h")) hl = (hl + (*op == 'i' ? 1 : -1)) & 65535;
+		} else if (!strcmp(op, "mov") || !strcmp(op, "mvi") || !strcmp(op, "inr") ||
+		    !strcmp(op, "dcr") || !strcmp(op, "ixget")) {
+			if (symbol_equal(s->first, "h") || symbol_equal(s->first, "l")) hl = -1;
+		} else if (*op && strcmp(op, "nop") && strcmp(op, "equ") && strcmp(op, "bit"))
+			hl = -1;
+		/* No IX/IY alias proof for a protected compact object. Indexed
+		 * CB forms other than BIT always write the addressed byte. */
+		if (!strcmp(op, "block") && (s->first[0] == 'l' || s->first[0] == 'i')) {
+			source_report(diagnostics, record, "compact layout: cannot exclude a block write to protected data");
+			return 0;
+		}
+		int indexed_cb = s->index_reg && s->zsize == 4 && strncmp(op, "ix", 2);
+		if (s->index_reg && (!strcmp(op, "ixstore") || !strcmp(op, "iximm") ||
+		    !strcmp(op, "ixsp") || !strcmp(op, "inr") || !strcmp(op, "dcr") ||
+		    (indexed_cb && strcmp(op, "bit")))) {
+			source_report(diagnostics, record, "compact layout: cannot exclude an indexed write to protected data");
+			return 0;
+		}
 		const char *text = s->first;
 		pair_use_t use = {0};
 		if (!strcmp(s->opcode, "lxi")) {
 			text = s->second;
 			use = pair_use(source, i, s->first);
 		} else if (!strcmp(s->opcode, "sta")) use.write_bytes = 1;
-		else if (!strcmp(s->opcode, "shld")) use.write_bytes = 2;
+		else if (!strcmp(s->opcode, "shld") || !strcmp(s->opcode, "ixwrite")) use.write_bytes = 2;
 		if (!use.write_bytes) continue;
 		long address = 0;
 		int known = symbols_eval(symbols, text, symbols->addresses[i], &address);
@@ -284,7 +348,8 @@ check_operand(const source_program_t *source, const symbol_table_t *symbols,
 	const source_binding_t *b = &source->bindings[i];
 	const char *op = s->opcode, *text = s->first;
 	int direct = !strcmp(op, "lda") || !strcmp(op, "sta") ||
-	    !strcmp(op, "lhld") || !strcmp(op, "shld");
+	    !strcmp(op, "lhld") || !strcmp(op, "shld") || !strcmp(op, "ixload") ||
+	    !strcmp(op, "ixread") || !strcmp(op, "ixwrite");
 	int transfer = flow_transfer(s);
 	int pair = !strcmp(op, "lxi");
 	int word = !strcmp(op, "dw");

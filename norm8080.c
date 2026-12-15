@@ -33,6 +33,10 @@ emit_named_8080(const source_program_t *program, const symbol_table_t *symbols, 
 			source_report(diagnostics, record, record->problem);
 			return 0;
 		}
+		if (stmt->relative || stmt->zsize) {
+			source_report(diagnostics, record, "Z80 operation has no equivalent ASM80 encoding and flag contract");
+			return 0;
+		}
 		if (symbols) {
 			label = symbol_find(symbols, stmt->label);
 			if (label) strcpy(renamed.label, label->preferred);

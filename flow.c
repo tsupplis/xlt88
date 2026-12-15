@@ -24,7 +24,7 @@ int
 flow_transfer(const statement_t *stmt)
 {
 	const char *op = stmt->opcode;
-	return !strcmp(op, "jmp") || !strcmp(op, "call") ||
+	return !strcmp(op, "jmp") || !strcmp(op, "call") || !strcmp(op, "djnz") ||
 	    ((*op == 'c' || *op == 'j') && condition(op + 1));
 }
 
@@ -83,17 +83,17 @@ flow_build(const source_program_t *source, flow_graph_t *graph)
 		flow_node_t *node = &graph->nodes[i];
 		node->next = i + 1 < source->count ? (long)i + 1 : -1;
 		node->target = -1;
-		node->conditional = *op && condition(op + 1);
+		node->conditional = (*op && condition(op + 1)) || !strcmp(op, "djnz");
 		/* EQU defines a symbol but emits no bytes and has no entry point. */
 		if (record->problem) node->kind = flow_barrier;
 		else if (!strcmp(op, "equ") || (source->bindings && source->bindings[i].transparent))
 			node->kind = flow_next;
 		else if (data(op)) node->kind = flow_barrier;
-		else if (!strcmp(op, "jmp") || (*op == 'j' && node->conditional)) node->kind = flow_branch;
+		else if (!strcmp(op, "jmp") || !strcmp(op, "djnz") || (*op == 'j' && node->conditional)) node->kind = flow_branch;
 		else if (!strcmp(op, "call") || (*op == 'c' && node->conditional)) node->kind = flow_call;
 		else if (!strcmp(op, "ret") || (*op == 'r' && node->conditional)) node->kind = flow_return;
 		else if (!strcmp(op, "pchl") || !strcmp(op, "rst")) node->kind = flow_indirect;
-		else node->kind = ordinary(op) ? flow_next : flow_barrier;
+		else node->kind = stmt->zsize || ordinary(op) ? flow_next : flow_barrier;
 		if (node->kind == flow_branch || node->kind == flow_call)
 			node->target = source->bindings ? source->bindings[i].target : destination(source, stmt->first);
 		if ((node->kind == flow_branch || node->kind == flow_return) && !node->conditional)

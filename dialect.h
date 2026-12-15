@@ -9,6 +9,10 @@ typedef struct statement {
 	char first[256];
 	char second[256];
 	char comment[256];
+	unsigned char relative; /* Two-byte JR or DJNZ. */
+	unsigned char zsize; /* Nonzero for native-only Zilog forms. */
+	char index_reg; /* X or Y for IX or IY. */
+	signed char displacement;
 } statement_t;
 
 /* Explicit RMAC placement survives section grouping. Other readers leave
@@ -75,6 +79,8 @@ void source_report(FILE *, const source_record_t *, const char *);
 int emit_normalized_8080(const source_program_t *, FILE *, FILE *);
 void source_destroy(source_program_t *);
 
+const char *z80_translate(statement_t *);
+extern const dialect_t z80_dialect;
 extern const dialect_t asm80_dialect;
 extern const dialect_t m80_dialect;
 extern const dialect_t mac_dialect;
