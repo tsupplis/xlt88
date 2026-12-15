@@ -26,7 +26,7 @@ is immutable and may be lowered independently for both OS targets.
 | norm8080: emit_named_8080 | Borrow source/symbols; emit normalized CP/M ASM source |
 | flow / farptr | Per-record successors and conservative ES read selection from backend result contracts |
 | osrecog / flags / regions / fcb* | Owned conservative analysis plans; flags consumes flow; no application-name rules |
-| compact | Check segment references, plan stable code/data order and bound each emitted group |
+| compact / inldata | Check segment references, recognize inline messages and indirect transfers, plan code/data order and bound each emitted group |
 | trans: lower_named | Borrow source/symbols/backend; build owned target_program_t |
 | cpm86/msdos/reset/conbuf | Native service ABI and stack/buffer adapters |
 | target/shrink | Copy events/expressions, prove branch bounds, replay via target_write |
@@ -216,13 +216,57 @@ The final DB 0 anchors the entire DSEG, including trailing reserved storage.
 CSEG also gets an anchor when it ends in a reservation or alignment.
 Without that byte GENCMD can omit the reservation.
 
-The checks cover direct references and selected indirect uses, including
-an immediately dereferenced LHLD from a DW table. Review pointers carried
-across control flow, dynamically built addresses and stack conventions.
-Inline data after a call, PCHL, XTHL, fixed regions, ASEG and generated
-writable inline service storage require a port or flat layout. For example,
-WASH15 uses XTHL to read inline text through a saved CS return address.
+### Address arithmetic and service storage
+
+ASM86 evaluates low and high bytes of DS offsets (`AND 0FFh`, `SHR 8`
+or division by 256) and page masks (`AND 0FF00h`) after placement.
+An initial ORG 100h describes the input. A later forward ORG may position
+data when execution cannot fall through. ORG and ALIGN require constants,
+including any nested equates, so placement cannot change the value after
+the translator has used it. The size pass checks the gap
+against the actual data group, including service storage. Code origins
+and explicit ASEG still require flat layout.
+
+The CP/M-86 disk-reset adapter needs a writable FCB and search buffer.
+Compact mode loads their DS offset explicitly. The backend emits one
+buffer per reset site before user data, keeping the space after the
+last user label available for application growth. Flat mode continues
+to obtain the offset from CALL/POP.
+
+### Inline messages and indirect transfers
+
+The compact placement plan records matched sites by source ordinal.
+The original records and 8080 flow bindings remain available to analysis.
+
+* The inline reader must exchange HL with the return address, scan
+  seven-bit bytes through HL, then exchange back and return. Every direct
+  call must supply a DB sequence with a placement-independent terminator
+  at the end. Output may use a direct BDOS character write or a recognized
+  local wrapper that preserves HL and balances its register saves. The
+  translated call passes the DS offset in SI. The reader saves BX on
+  entry and restores it before RET. This uses one extra stack word and
+  leaves the CS return address intact. Source labels still address the
+  writable bytes, including text modified before printing.
+* A recognized three-byte command loop reads one key and one DW code
+  address per entry. Its zero-key sentinel, scan branches and code labels
+  are checked before retaining XTHL/RET dispatch. PCHL also accepts an
+  immediately preceding LXI H with a code label or LHLD from a named
+  DW code pointer. The translator collects those targets before checking
+  for branches into the middle of a dispatcher or an inline reader.
+* Both the original 8080 layout and the final data offsets are checked
+  for stores to command keys, jump pointers and message terminators.
+  The checks cover STA and SHLD and the first recognized write following
+  LXI, including INX/DCX adjustments, XCHG and immediate stack pushes.
+  Text edits must preserve the position of the first seven-bit zero.
+* Review writes through aliases, computed pointers, other stack conventions
+  and indirect entry points. The checks rely on static code and stable
+  command tables. They do not prove arbitrary control flow or track every
+  possible memory write. Unmatched return-address uses require a port.
 
 `tests/compact.py` checks both CMD group descriptors, the actual file
 length, data offsets, the base page and execution under emu2. Its large
 fixture reads a high data label from a 71,056-byte combined image.
+The application tests compare VTL-2 console and file execution, five
+WASH15 transcripts, and four DISK7 transcripts plus a cross-drive copy.
+`tests/allreset.py` checks drive selection, DMA, directory-search results
+and file preservation in both CP/M-86 models.

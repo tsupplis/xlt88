@@ -5,8 +5,11 @@
 /* Relocation algebra follows RMAC: only adding an absolute displacement or
  * subtracting matching relocation types is legal. This pass checks types,
  * while the shared layout pass later evaluates the concrete placed values. */
-int
-relocation_symbol(const source_program_t *source, const unsigned char *sections,
+static int expression_section(const source_program_t *, const unsigned char *,
+    const expr_t *, size_t, int, unsigned);
+
+static int
+symbol_section(const source_program_t *source, const unsigned char *sections,
     const char *name, int compact, unsigned depth)
 {
 	for (size_t i = 0; i < source->count; ++i) {
@@ -20,26 +23,26 @@ relocation_symbol(const source_program_t *source, const unsigned char *sections,
 		if (tree && tree->kind == expr_binary && tree->op == expr_and &&
 		    tree->right->kind == expr_integer && tree->right->integer == 65535)
 			value = tree->left;
-		int type = relocation_type(source, sections, value, i, compact, depth + 1);
+		int type = expression_section(source, sections, value, i, compact, depth + 1);
 		expr_destroy(tree);
 		return type;
 	}
 	return -1;
 }
 
-int
-relocation_type(const source_program_t *source, const unsigned char *sections,
+static int
+expression_section(const source_program_t *source, const unsigned char *sections,
     const expr_t *tree, size_t record, int compact, unsigned depth)
 {
 	int left, right;
 	if (!tree || depth > 64) return -1;
 	if (tree->kind == expr_integer || tree->kind == expr_string) return 0;
 	if (tree->kind == expr_location) return sections[record];
-	if (tree->kind == expr_symbol) return relocation_symbol(source, sections, tree->text, compact, depth + 1);
-	left = relocation_type(source, sections, tree->left, record, compact, depth + 1);
+	if (tree->kind == expr_symbol) return symbol_section(source, sections, tree->text, compact, depth + 1);
+	left = expression_section(source, sections, tree->left, record, compact, depth + 1);
 	if (left < 0) return -1;
 	if (tree->kind == expr_unary) return left == 0 ? 0 : -1;
-	right = relocation_type(source, sections, tree->right, record, compact, depth + 1);
+	right = expression_section(source, sections, tree->right, record, compact, depth + 1);
 	if (right < 0) return -1;
 	if (tree->kind == expr_list) return left || right ? 1 : 0;
 	/* Native ASM86 can extract bytes and page-align a relocated DS
@@ -55,6 +58,29 @@ relocation_type(const source_program_t *source, const unsigned char *sections,
 	return !left && !right ? 0 : -1;
 }
 
+int
+relocation_type(const source_program_t *source, const unsigned char *sections,
+    const expr_t *tree, size_t record, unsigned depth)
+{
+	return expression_section(source, sections, tree, record, 0, depth);
+}
+
+int
+relocation_symbol(const source_program_t *source, const unsigned char *sections,
+    const char *name, unsigned depth)
+{
+	return symbol_section(source, sections, name, 0, depth);
+}
+
+int
+compact_type(const source_program_t *source, const unsigned char *sections,
+    const expr_t *tree, size_t record)
+{
+	const statement_t *s = &source->records[record].statement;
+	if (!strcmp(s->opcode, "equ")) return symbol_section(source, sections, s->label, 1, 0);
+	return expression_section(source, sections, tree, record, 1, 0);
+}
+
 static const char *
 resolve(void *context, const char *name, int *equ, size_t *id)
 {
@@ -68,6 +94,7 @@ resolve(void *context, const char *name, int *equ, size_t *id)
 typedef struct eval_context {
 	const symbol_table_t *table;
 	unsigned depth;
+	int constants_only;
 } eval_context_t;
 
 static int
@@ -79,20 +106,21 @@ lookup(void *context, size_t id, const char *name, long *value)
 	int result;
 	if (!item || eval->depth >= 128) return 0;
 	if (!item->is_equ) {
-		if (item->source_address < 0) return 0;
+		if (eval->constants_only || item->source_address < 0) return 0;
 		*value = item->source_address;
 		return 1;
 	}
 	++eval->depth;
-	result = expr_eval(item->expression, lookup, eval, item->definition_address, value);
+	result = expr_eval(item->expression, lookup, eval,
+	    eval->constants_only ? -1 : item->definition_address, value);
 	--eval->depth;
 	return result;
 }
 
-int
-symbols_eval(const symbol_table_t *table, const char *text, long location, long *value)
+static int
+evaluate(const symbol_table_t *table, const char *text, long location, int constants_only, long *value)
 {
-	eval_context_t eval = { table, 0 };
+	eval_context_t eval = { table, 0, constants_only };
 	const char *error;
 	expr_t *tree = expr_parse(text, resolve, (void *)table, 0, &error);
 	int result = expr_eval(tree, lookup, &eval, location, value);
@@ -100,13 +128,26 @@ symbols_eval(const symbol_table_t *table, const char *text, long location, long 
 	return result;
 }
 
-static long
-data_size(const expr_t *tree, long width)
+int
+symbols_eval(const symbol_table_t *table, const char *text, long location, long *value)
 {
+	return evaluate(table, text, location, 0, value);
+}
+
+int
+symbols_constant(const symbol_table_t *table, const char *text, long *value)
+{
+	return evaluate(table, text, -1, 1, value);
+}
+
+long
+initializer_size(const expr_t *tree, long width)
+{
+	if (!tree) return -1;
 	long a, b;
 	if (tree->kind == expr_list) {
-		a = data_size(tree->left, width);
-		b = data_size(tree->right, width);
+		a = initializer_size(tree->left, width);
+		b = initializer_size(tree->right, width);
 		return a < 0 || b < 0 || a > 65536 - b ? -1 : a + b;
 	}
 	if (tree->kind == expr_string) {
@@ -146,7 +187,7 @@ source_size(const statement_t *stmt, const symbol_table_t *table, long pc)
 	if (!strcmp(op, "db") || !strcmp(op, "dw")) {
 		const char *error;
 		expr_t *tree = expr_parse(stmt->first, resolve, (void *)table, 1, &error);
-		value = tree ? data_size(tree, !strcmp(op, "db") ? 1 : 2) : -1;
+		value = tree ? initializer_size(tree, !strcmp(op, "db") ? 1 : 2) : -1;
 		expr_destroy(tree);
 		return value;
 	}

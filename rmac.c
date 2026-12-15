@@ -42,7 +42,7 @@ check_expression(const source_program_t *source, const unsigned char *sections,
 {
 	const char *error;
 	expr_t *tree = expr_parse(text, NULL, NULL, 1, &error);
-	int type = relocation_type(source, sections, tree, record, 0, 0);
+	int type = relocation_type(source, sections, tree, record, 0);
 	expr_destroy(tree);
 	return type >= 0 && (!absolute || !type);
 }
@@ -67,7 +67,7 @@ public_names(const source_program_t *source, const unsigned char *sections,
 			while (isspace((unsigned char)*p)) ++p;
 			if (!n || isdigit((unsigned char)name[0]) || (*p && *p != ','))
 				return "invalid RMAC PUBLIC symbol list";
-			if (relocation_symbol(source, sections, name, 0, 0) < 0)
+			if (relocation_symbol(source, sections, name, 0) < 0)
 				return "RMAC PUBLIC symbol must be defined in this module";
 			for (size_t k = 0; k < *count; ++k)
 				if (!strncmp(names[k], name, 6) && strcmp(names[k], name))
@@ -142,7 +142,7 @@ place(source_program_t *program)
 		}
 		if (!relocatable || !*op) continue;
 		if (!strcmp(op, "equ")) {
-			if (relocation_symbol(program, sections, stmt->label, 0, 0) >= 0) continue;
+			if (relocation_symbol(program, sections, stmt->label, 0) >= 0) continue;
 		} else if (!strcmp(op, "lxi")) {
 			if (check_expression(program, sections, stmt->second, i, 0)) continue;
 		} else if (!strcmp(op, "mvi")) {

@@ -2268,6 +2268,15 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 			translate(ctx);
 	}
 	if (ctx->inverted_ac) repair_ac(ctx, 1);
+	/* Keep the placement plan alive until the final instruction sizes
+	 * and relocated data addresses have been checked. */
+	if (!ctx->errors && !target->failed && !target_shrink(target)) {
+		target->failed = 1;
+		target->error = "cannot allocate branch optimisation";
+	}
+	if (!ctx->errors && !target->failed && target->compact &&
+	    !compact_fits(program, symbols, target, &regions, backend->compact_limit, diagnostics))
+		++ctx->errors;
 cleanup:
 	regions_destroy(&regions);
 	fcb_destroy(&fcbs);
@@ -2292,10 +2301,6 @@ lower_named(const source_program_t *source, const symbol_table_t *symbols, const
 		return 1;
 	}
 	int result = translate_program(source, symbols, backend, target, diagnostics);
-	if (!result && !target->failed && !target_shrink(target)) {
-		target->failed = 1;
-		target->error = "cannot allocate branch optimisation";
-	}
 	if (target->failed) {
 		char message[512];
 		snprintf(message, sizeof(message), "cannot build target program: %s", target->error ? target->error : "allocation failure");
@@ -2304,8 +2309,6 @@ lower_named(const source_program_t *source, const symbol_table_t *symbols, const
 		else fprintf(diagnostics, "xlt88: %s\n", message);
 		return 1;
 	}
-	if (!result && target->compact &&
-	    !compact_fits(source, symbols, target, backend->compact_limit, diagnostics)) return 1;
 	return result;
 }
 

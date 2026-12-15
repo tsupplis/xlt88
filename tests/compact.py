@@ -205,11 +205,102 @@ exit: jmp 0
 """ + printer + ' end\n'
     code, data = compact('inline', inline)
     assert b'O?' in data and execute('inline', timeout=4).strip() == b'OK!'
+    local = inline.replace(' push h\n mvi c,2\n call 5\n pop h', ' call put').replace(
+        ' end\n', 'put: push h\n mov e,a\n mvi c,2\n call 5\n pop h\n ret\n end\n')
+    compact('local', local)
+    assert execute('local', timeout=4).strip() == b'OK!'
+    compact('patch', inline.replace(' sta msg+1', ' lxi d,msg\n inx d\n stax d'))
+    assert execute('patch', timeout=4).strip() == b'OK!'
     for bad in (inline.replace(' db 0', ' db 1'), inline.replace(' db 0', ' db 0,1'),
                 inline.replace(' inx h', ' dcx h'), inline.replace('exit: jmp 0', 'exit: jmp show'),
-                inline.replace(' mov a,m', ' mov m,a')):
+                inline.replace(' mov a,m', ' mov m,a'), inline.replace('exit: jmp 0', 'exit: nop'),
+                inline.replace(' end\n', 'entry: dw show\n end\n'),
+                inline.replace('exit: jmp 0', 'exit: lxi h,show\n pchl\n jmp 0'),
+                inline.replace('exit: jmp 0', 'exit: lxi h,loop\n pchl\n jmp 0'),
+                inline.replace(' sta msg+1', ' sta msg+2'),
+                inline.replace(' sta msg+1', ' shld msg+1'),
+                inline.replace(' sta msg+1', ' lxi h,msg+2\n inr m'),
+                inline.replace(' db 0', ' db (msg-10bh) and 0ffh'),
+                local.replace('pop h\n ret', 'pop h\n inx h\n ret')):
         translate('badmsg', bad, fail=b'compact')
     print('3C: fixed page, pointer bytes, writable inline messages and HL preservation passed')
+
+    dispatch = """ org 100h
+ mvi a,'B'
+ call select
+ jmp 0
+select: lxi h,table
+ mov b,a
+scan: mov a,m
+ ora a
+ rz
+ cmp b
+ jz found
+ inx h
+ inx h
+ inx h
+ jmp scan
+found: inx h
+ mov a,m
+ inx h
+ mov h,m
+ mov l,a
+ xthl
+ ret
+print: lxi d,text
+ mvi c,9
+ call 5
+stop: jmp 0
+table: db 'A'
+ dw stop
+ db 'B'
+ dw print
+ db 0
+text: db 'TABLE$'
+ end
+"""
+    compact('dispatch', dispatch)
+    assert execute('dispatch', timeout=4).strip() == b'TABLE'
+    for bad in (dispatch.replace('dw print', 'dw text'), dispatch.replace('dw print', 'dw 523'),
+                dispatch.replace(' call select', ' sta table+2\n call select'),
+                dispatch.replace(' call select', ' lxi h,table\n inx h\n mov m,a\n call select'),
+                dispatch.replace(' call select', ' lxi h,found\n pchl\n call select'),
+                dispatch.replace("table: db 'A'", "table: db table and 0ffh"),
+                dispatch.replace('db 0', 'db 2'), dispatch.replace('jmp scan', 'jmp found'),
+                dispatch.replace('jmp 0', 'jmp found', 1)):
+        translate('badtable', bad, fail=b'compact')
+    print('3C: validated key and code-offset dispatch passed')
+
+    jump = """ org 100h
+ lxi sp,stack
+ lxi h,first
+ pchl
+first: lhld dest
+ pchl
+print: lxi d,text
+ mvi c,9
+ call 5
+ jmp 0
+dest: dw print
+text: db 'JUMP$'
+ ds 128
+stack:
+ end
+"""
+    compact('jump', jump)
+    assert execute('jump', timeout=4).strip() == b'JUMP'
+    for bad in (jump.replace('dw print', 'dw text'), jump.replace('dw print', 'dw 0'),
+                jump.replace(' lxi sp,stack', ' shld dest\n lxi sp,stack'),
+                # The intervening code moves away. The store now hits dest.
+                jump.replace(' lxi sp,stack', ' sta base+1\n jmp ok\nbase: db 0\nok: lxi sp,stack'),
+                jump.replace(' lxi sp,stack', ' sta dest+65535+1\n lxi sp,stack'),
+                jump.replace(' lxi sp,stack', ' lxi h,dest\n mvi m,0\n lxi sp,stack'),
+                jump.replace(' lxi sp,stack', ' lxi d,dest\n inx d\n stax d\n lxi sp,stack'),
+                jump.replace(' lxi sp,stack', ' lxi sp,dest+2\n push h'),
+                jump.replace('lxi h,first', 'lxi h,text'), jump.replace(' pchl', ' inx h\n pchl'),
+                jump.replace(' lxi h,first', ' jz extra\n lxi h,first').replace(' pchl', 'extra: pchl', 1)):
+        translate('badjump', bad, fail=b'compact')
+    print('3C: direct and DW-loaded PCHL with a local stack passed')
 
     for i, (src, reason) in enumerate((
         (' nop\nmsg: db 1\n jmp 0', b'fall'),
@@ -217,11 +308,16 @@ exit: jmp 0
         ('again: lda again\n jmp 0', b'code'),
         ('again: lxi h,again\n mov a,m\n jmp 0', b'code'),
         ('again: lhld ptr\n mov a,m\n jmp 0\nptr: dw again', b'code'),
+        (' jmp ok\nbase: db 0\nok: lhld base+1\n mov a,m\n jmp 0\nptr: dw ok', b'code'),
         (' lxi h,1234h\n mov a,m\n jmp 0', b'address'),
         ('again: jmp 0\nsize: dw size-again', b'segment'),
         (' lda 345h\n jmp 0', b'address'),
         (' jmp 0\n org 200h\n nop', b'org'),
+        (' jmp 0\nbase: db 0\n org base+100h\nnext: db 1', b'org'),
+        (' nop\n jmp 0\nbuf: db 65\n align buf and 0ffh\n db 1', b'align'),
+        (' jmp 0\n ds 62721\n align 256\n db 42', b'segment'),
         (' jmp 0\n ds 500\n org 200h\nbytes: db 1', b'org'),
+        (' mvi c,13\n call 5\n jmp 0\n org 140h\nbytes: db 1', b'org'),
         (' jmp 0\nbytes: ds 65281', b'segment'),
         (' jmp 0\nbytes: ds 65280', b'segment'),
         (' jmp 0\nbytes: ds 62800', b'segment'),

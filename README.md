@@ -39,15 +39,19 @@ cpm86_gencmd hello
 
 Code starts at CS:0000h. Data starts at DS:0100h after the base page.
 Explicit RMAC CSEG/DSEG declarations take precedence. For unmarked
-source, instructions go to code and DB, DW and DS go to data. A single
-initial ORG 100h is allowed. Each group is limited to 63,056 bytes,
+source, instructions go to code and DB, DW and DS go to data. An optional
+initial ORG 100h sets the source origin. Later forward data origins can
+pin buffers to a page. ORG and ALIGN need constants independent of label
+placement. Each group is limited to 63,056 bytes,
 including padding, the data base page and a final initialized data byte.
 The combined size can exceed 64 KiB.
 
-Review indirect pointers and any code that reads its own instructions
-or return addresses before using compact mode. The translator rejects
-known unsafe patterns, including inline arguments after CALL, PCHL,
-XTHL and service helpers that rely on shared code and data.
+The unchanged VTL-2, WASH15 and DISK7 sources run in compact mode in
+the application regression. Supported patterns include address-byte
+extraction, writable inline text with a fixed terminator, checked table dispatch and a
+local stack in DS. Unrecognized inline arguments, XTHL and PCHL uses
+stop translation. Review dynamically constructed pointers, writes through
+aliases and stack capacity before relying on a port.
 See the [layout contract and limits](design.md#compact-memory-model).
 
 The default DOS translation audits in-place file control blocks (FCBs).

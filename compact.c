@@ -12,6 +12,8 @@ storage(const char *op)
 	return !strcmp(op, "db") || !strcmp(op, "dw") || !strcmp(op, "ds");
 }
 
+static int check_accesses(const source_program_t *, const symbol_table_t *, const region_plan_t *, FILE *);
+
 /* Verify the emitted instruction stream after shrinking. Input byte counts
  * alone miss native expansion. Round up at each alignment, independently
  * in each segment. DS can refer to an earlier data label or a location
@@ -19,16 +21,18 @@ storage(const char *op)
  * offsets. CS offsets are upper bounds and cannot define reserve counts. */
 int
 compact_fits(const source_program_t *source, const symbol_table_t *symbols,
-    const target_program_t *target, long limit, FILE *diagnostics)
+    const target_program_t *target, const region_plan_t *plan, long limit, FILE *diagnostics)
 {
 	long pc = 0;
 	int data = 0;
 	symbol_table_t placed = *symbols;
 	placed.items = calloc(symbols->count ? symbols->count : 1, sizeof(*placed.items));
-	if (!placed.items) {
+	placed.addresses = malloc((source->count ? source->count : 1) * sizeof(*placed.addresses));
+	if (!placed.items || !placed.addresses) {
 		fputs("xlt88: cannot allocate compact symbol offsets\n", diagnostics);
-		return 0;
+		goto failure;
 	}
+	for (size_t i = 0; i < source->count; ++i) placed.addresses[i] = -1;
 	for (size_t i = 0; i < placed.count; ++i) {
 		placed.items[i] = symbols->items[i];
 		placed.items[i].source_address = placed.items[i].definition_address = -1;
@@ -52,27 +56,25 @@ compact_fits(const source_program_t *source, const symbol_table_t *symbols,
 				if (!item->is_equ) label->source_address = pc;
 			}
 		}
-		if (event->kind == output_data_bytes || event->kind == output_data_words ||
-		    event->kind == output_reserve_bytes) {
-			if (data && !event->source_line) {
-				statement_t literal = {0};
-				const char *text = event->operands[0].text;
-				if (!text || strlen(text) >= sizeof(literal.first)) goto failure;
-				strcpy(literal.first, text);
-				strcpy(literal.opcode, event->kind == output_data_bytes ? "db" :
-				    event->kind == output_data_words ? "dw" : "ds");
-				size = source_size(&literal, &placed, pc);
-				goto check_size;
-			}
-			/* CALL/POP adapters with writable inline bytes need CS=DS. */
-			if (!record || !storage(record->statement.opcode)) {
-				if (record) source_report(diagnostics, record,
-				    "compact layout: inline service storage requires the 8080 model");
-				else fputs("xlt88: compact layout cannot place inline service storage\n", diagnostics);
-				goto failure;
-			}
-		}
-		if (event->kind == output_origin) {
+		int storage_event = event->kind == output_data_bytes || event->kind == output_data_words ||
+		    event->kind == output_reserve_bytes;
+		/* DB and DW lists expand to several events sharing one source
+		 * record. Retain the first offset, including for unnamed entries. */
+		if (data && storage_event && record && placed.addresses[event->source_line - 1] < 0)
+			placed.addresses[event->source_line - 1] = pc;
+		if (storage_event && data && !event->source_line) {
+			/* The backend emits literal initializer lists and reserves
+			 * without a source record. Count their bound expressions. */
+			const expr_t *expr = event->operands[0].expression;
+			if (event->kind == output_reserve_bytes) {
+				if (!expr_eval(expr, NULL, NULL, pc, &size)) size = -1;
+			} else size = initializer_size(expr, event->kind == output_data_words ? 2 : 1);
+		} else if (storage_event && (!record || !storage(record->statement.opcode))) {
+			if (record) source_report(diagnostics, record,
+			    "compact layout: inline service storage requires the 8080 model");
+			else fputs("xlt88: compact layout cannot place inline service storage\n", diagnostics);
+			goto failure;
+		} else if (event->kind == output_origin) {
 			size = event->operands[0].value - pc;
 			if (!data || size < 0) {
 				source_report(diagnostics, record, "compact ORG overlaps placed data");
@@ -84,8 +86,6 @@ compact_fits(const source_program_t *source, const symbol_table_t *symbols,
 		else size = target_byte_bound(event);
 		/* GENCMD needs a final initialized byte for DSEG and for any
 		 * trailing CSEG reservation. Leave space at those boundaries. */
-check_size:
-		;
 		int anchor = data || event->kind == output_reserve_bytes || event->kind == output_alignment;
 		if (size < 0 || size > limit - anchor - pc) {
 			char problem[160];
@@ -97,9 +97,12 @@ check_size:
 		}
 		pc += size;
 	}
+	if (!check_accesses(source, &placed, plan, diagnostics)) goto failure;
+	free(placed.addresses);
 	free(placed.items);
 	return 1;
 failure:
+	free(placed.addresses);
 	free(placed.items);
 	return 0;
 }
@@ -140,27 +143,47 @@ classify(const source_program_t *source, size_t count, unsigned char *sections)
 	}
 }
 
-/* Distinguish an immediately dereferenced pair from a scalar constant.
- * Follow address adjustments and XCHG, stopping at an unknown use. */
-static int
-dereferenced(const source_program_t *source, size_t i, const char *pair)
+typedef struct pair_use {
+	int memory, write_bytes;
+	long offset;
+} pair_use_t;
+
+/* Follow the first access through a loaded register pair. Only address
+ * adjustments and exchanges preserve a known offset across instructions. */
+static pair_use_t
+pair_use(const source_program_t *source, size_t i, const char *pair)
 {
-	if (symbol_equal(pair, "sp")) return 1;
+	pair_use_t use = { .memory = symbol_equal(pair, "sp") };
 	for (++i; i < source->count; ++i) {
 		const statement_t *s = &source->records[i].statement;
 		const char *op = s->opcode;
-		if (!*op || !strcmp(op, "nop") || !strcmp(op, "equ") ||
-		    !strcmp(op, "inx") || !strcmp(op, "dcx")) continue;
+		if (!*op || !strcmp(op, "nop") || !strcmp(op, "equ")) continue;
+		if (!strcmp(op, "inx") || !strcmp(op, "dcx")) {
+			if (symbol_equal(s->first, pair)) use.offset += !strcmp(op, "inx") ? 1 : -1;
+			continue;
+		}
 		if (!strcmp(op, "xchg")) {
 			if (symbol_equal(pair, "h")) pair = "d";
 			else if (symbol_equal(pair, "d")) pair = "h";
 			continue;
 		}
-		if (!strcmp(op, "ldax") || !strcmp(op, "stax")) return symbol_equal(s->first, pair);
-		return symbol_equal(pair, "h") && (!strcmp(op, "sphl") ||
-		    symbol_equal(s->first, "m") || symbol_equal(s->second, "m"));
+		if (symbol_equal(pair, "sp")) {
+			if (!strcmp(op, "push") || !strcmp(op, "call")) {
+				use.offset -= 2;
+				use.write_bytes = 2;
+			}
+		} else if ((!strcmp(op, "ldax") || !strcmp(op, "stax")) && symbol_equal(s->first, pair)) {
+			use.memory = 1;
+			use.write_bytes = !strcmp(op, "stax");
+		} else if (symbol_equal(pair, "h")) {
+			int dest = symbol_equal(s->first, "m");
+			use.memory = dest || symbol_equal(s->second, "m") || !strcmp(op, "sphl");
+			use.write_bytes = dest && (!strcmp(op, "mov") || !strcmp(op, "mvi") ||
+			    !strcmp(op, "inr") || !strcmp(op, "dcr"));
+		}
+		break;
 	}
-	return 0;
+	return use;
 }
 
 /* A DW table can mix CS and DS offsets. Inspect the selected word, not
@@ -172,6 +195,7 @@ code_word(const source_program_t *source, const symbol_table_t *symbols,
 	long address;
 	if (!symbols_eval(symbols, source->records[load].statement.first,
 	    symbols->addresses[load], &address)) return 0;
+	address &= 0xffff;
 	for (size_t j = 0; j < source->count; ++j) {
 		const statement_t *s = &source->records[j].statement;
 		long base = symbols->addresses[j];
@@ -186,11 +210,68 @@ code_word(const source_program_t *source, const symbol_table_t *symbols,
 			word = offset == last ? word->right : word->left;
 			last -= 2;
 		}
-		int code = relocation_type(source, sections, word, j, 1, 0) == section_code;
+		int code = compact_type(source, sections, word, j) == section_code;
 		expr_destroy(tree);
 		return code;
 	}
 	return 0;
+}
+
+/* A gap between data declarations can disappear when code moves to CS.
+ * Check the original contract and the actual DS layout independently. */
+static int
+check_accesses(const source_program_t *source, const symbol_table_t *symbols,
+    const region_plan_t *plan, FILE *diagnostics)
+{
+	/* One bit per possible offset. A store can straddle two objects. */
+	unsigned char guarded[65536/8] = {0};
+	int guards = 0;
+	for (size_t j = plan->code_count; j < plan->count; ++j) {
+		size_t k = plan->order[j];
+		const compact_site_t *site = &plan->sites[k];
+		if (!site->guard) continue;
+		const source_record_t *record = &source->records[k];
+		long first = symbols->addresses[k];
+		if (site->guard == guard_terminator && first >= 0)
+			first += source_size(&record->statement, symbols, first) - 1;
+		long last = first + (site->guard == guard_word);
+		if (first < 0 || last > 65535) {
+			source_report(diagnostics, record, "compact layout: unknown offset for protected data");
+			return 0;
+		}
+		for (long at = first; at <= last; ++at) guarded[at/8] |= 1u << (at%8);
+		guards = 1;
+	}
+	for (size_t i = 0; i < source->count; ++i) {
+		const source_record_t *record = &source->records[i];
+		const statement_t *s = &record->statement;
+		if (!strcmp(s->opcode, "end")) break;
+		if (!strcmp(s->opcode, "lhld") && pair_use(source, i, "h").memory &&
+		    code_word(source, symbols, plan->sections, i)) {
+			source_report(diagnostics, record, "compact layout: code pointer from DW cannot be dereferenced through DS");
+			return 0;
+		}
+		if (!guards) continue;
+		const char *text = s->first;
+		pair_use_t use = {0};
+		if (!strcmp(s->opcode, "lxi")) {
+			text = s->second;
+			use = pair_use(source, i, s->first);
+		} else if (!strcmp(s->opcode, "sta")) use.write_bytes = 1;
+		else if (!strcmp(s->opcode, "shld")) use.write_bytes = 2;
+		if (!use.write_bytes) continue;
+		long address = 0;
+		int known = symbols_eval(symbols, text, symbols->addresses[i], &address);
+		for (int byte = 0; byte < use.write_bytes; ++byte) {
+			unsigned at = ((unsigned long)address + use.offset + byte) & 0xffff;
+			if (!known || (guarded[at/8] & (1u << (at%8)))) {
+				source_report(diagnostics, record,
+				    "compact layout: cannot exclude a write to a jump table, code pointer or message terminator");
+				return 0;
+			}
+		}
+	}
+	return 1;
 }
 
 /* Data offsets can be used as native pointers. Code offsets are valid
@@ -214,11 +295,15 @@ check_operand(const source_program_t *source, const symbol_table_t *symbols,
 	    strcmp(op, "sui") && strcmp(op, "sbi") && strcmp(op, "ani") &&
 	    strcmp(op, "xri") && strcmp(op, "ori") && strcmp(op, "cpi") &&
 	    strcmp(op, "in") && strcmp(op, "out") && strcmp(op, "rst")) return NULL;
-	if (!strcmp(op, "equ")) type = relocation_symbol(source, sections, s->label, 1, 0);
+	if (!strcmp(op, "align")) {
+		long boundary;
+		if (!symbols_constant(symbols, text, &boundary)) return "compact ALIGN requires a constant boundary";
+	}
+	if (!strcmp(op, "equ")) type = compact_type(source, sections, NULL, i);
 	else {
 		const char *error;
 		expr_t *tree = expr_parse(text, NULL, NULL, word || !strcmp(op, "db"), &error);
-		type = relocation_type(source, sections, tree, i, 1, 0);
+		type = compact_type(source, sections, tree, i);
 		expr_destroy(tree);
 	}
 	if (type < 0) return "compact layout: unresolved or incompatible segment expression";
@@ -230,10 +315,7 @@ check_operand(const source_program_t *source, const symbol_table_t *symbols,
 			return "compact layout: external transfer needs a symbolic code target";
 	} else if (direct || pair) {
 		if (type == section_code) return "compact layout: code address cannot be used as a DS pointer";
-		if (!strcmp(op, "lhld") && dereferenced(source, i, "h") &&
-		    code_word(source, symbols, sections, i))
-			return "compact layout: code pointer from DW cannot be dereferenced through DS";
-		if (!type && (direct || dereferenced(source, i, s->first))) {
+		if (!type && (direct || pair_use(source, i, s->first).memory)) {
 			long value;
 			if (!symbols_eval(symbols, text, symbols->addresses[i], &value) || value < 0 || value >= 256)
 				return "compact layout: use a data label for an absolute memory address";
@@ -252,12 +334,12 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 	const char *problem = "cannot allocate compact placement";
 	while (count < source->count && strcmp(source->records[count].statement.opcode, "end")) ++count;
 	unsigned char *sections = calloc(source->count ? source->count : 1, 1);
+	plan->sections = sections;
 	plan->order = malloc((count ? count : 1) * sizeof(*plan->order));
 	plan->sites = calloc(source->count ? source->count : 1, sizeof(*plan->sites));
 	if (!sections || !plan->order || !plan->sites) goto failure;
 	classify(source, count, sections);
 	if (!compact_transfers(source, symbols, sections, plan->sites, diagnostics)) {
-		free(sections);
 		regions_destroy(plan);
 		return 0;
 	}
@@ -272,7 +354,7 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 			long address;
 			problem = "compact ORG requires initial 100h or a forward data origin";
 			if (*s->label || *s->second ||
-			    !symbols_eval(symbols, s->first, symbols->addresses[i], &address)) goto failure;
+			    !symbols_constant(symbols, s->first, &address)) goto failure;
 			if (!started) {
 				if (origin || address != 0x100) goto failure;
 				origin = 1;
@@ -282,13 +364,9 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 			continue;
 		}
 		if (!*op) continue;
-		problem = check_operand(source, symbols, sections, i);
+		problem = plan->sites[i].jump_load ? NULL : check_operand(source, symbols, sections, i);
 		if (problem) goto failure;
 		if (!strcmp(op, "equ")) continue;
-		if (!strcmp(op, "pchl")) {
-			problem = "compact layout: PCHL requires a proven code pointer";
-			goto failure;
-		}
 		if (storage(op)) {
 			if (plan->sites[i].message) falls = 0;
 			if (falls) {
@@ -300,7 +378,7 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 				problem = "compact layout: instruction in DSEG"; goto failure;
 			}
 			started = 1;
-			falls = strcmp(op, "jmp") && strcmp(op, "ret") && strcmp(op, "rst");
+			falls = strcmp(op, "jmp") && strcmp(op, "ret") && strcmp(op, "rst") && strcmp(op, "pchl");
 		}
 	}
 	if (!started) { problem = "compact layout needs a code entry"; goto failure; }
@@ -321,13 +399,15 @@ compact_regions(const source_program_t *source, const symbol_table_t *symbols,
 		if (section == section_code) plan->code_count = plan->count;
 	}
 	plan->reordered = 1;
-	free(sections);
+	if (!check_accesses(source, symbols, plan, diagnostics)) {
+		regions_destroy(plan);
+		return 0;
+	}
 	return 1;
 
 failure:
 	if (i < source->count) source_report(diagnostics, &source->records[i], problem);
 	else fprintf(diagnostics, "xlt88: %s\n", problem);
-	free(sections);
 	regions_destroy(plan);
 	return 0;
 }
