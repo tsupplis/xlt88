@@ -181,10 +181,11 @@ seed_states(const source_program_t *program, resolve_value_t resolve,
 		}
 	}
 	if (n) states[0] = unknown;
-	/* Unreferenced labels are independent entries. Direct calls contribute
-	 * their input states, but return registers are deliberately unknown. */
+	/* A vector can enter with any selector even when direct edges also
+	 * reach its destination. Local assignments can prove a new value. */
 	for (size_t i = 0; i < n; ++i) {
 		const statement_t *s = &program->records[i].statement;
+		if (program->bindings && program->bindings[i].indirect_entry) states[i] = unknown;
 		if (((s->label[0] && !one_of("equ set", s->opcode)) ||
 		    (program->bindings && program->bindings[i].internal)) &&
 		    (indirect || !incoming[i])) states[i] = unknown;

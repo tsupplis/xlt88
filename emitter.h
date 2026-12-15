@@ -19,6 +19,7 @@ typedef struct operand {
 	int use_es; /* Register-indirect memory through ES. */
 	int save_only; /* PUSH preserves the register for a matching POP.
 	                * The enclosed service does not read its entry value. */
+	int loop_counter; /* DEC CX supplies only the following JNZ. */
 } operand_t;
 
 /* output_alignment takes the boundary and an optional fill byte (default zero). */
@@ -32,6 +33,7 @@ typedef struct output {
 	const char *text;
 	operand_t operands[2];
 	int short_branch; /* Proven rel8 range; never inferred by an emitter. */
+	unsigned long source_line; /* Expanded source record, zero for synthetic setup. */
 } output_t;
 
 /* Events and their strings are borrowed for the duration of the callback. */

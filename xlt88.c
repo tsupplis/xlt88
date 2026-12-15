@@ -106,6 +106,7 @@ usage(FILE *out)
 	    "  --state-in=names.sym                 Read preferred symbol names\n"
 	    "  --state-out=names.sym                Write symbol naming state\n"
 	    "  --com-map=layout.map                 COM code/data/pointer annotations\n"
+	    "  --opt-report                         Explain native optimizations on stdout\n"
 	    "  --help                              Show this help\n"
 	    "\nOutput: .a86 selects ASM86; .asm and other extensions select NASM.\n"
 	    "Explicit --emit takes precedence. Extensions never select the OS or input reader.\n"
@@ -113,6 +114,35 @@ usage(FILE *out)
 	    "Automatic COM recovery is experimental; native emission requires a reviewed map.\n"
 	    "Use --emit=asm80 only to inspect the recovered source (exit 2, incomplete).\n"
 	    "Exit codes: 0 translated, 1 error, 2 draft output written and review required.\n", out);
+}
+
+typedef struct opt_report {
+	const source_program_t *source;
+	size_t applied, skipped, saved, unknown;
+} opt_report_t;
+
+static void
+report_decision(void *context, unsigned long line, const char *rule, int applied,
+    int bytes, const char *reason)
+{
+	opt_report_t *report = context;
+	const source_record_t *r = line && line <= report->source->count ?
+	    &report->source->records[line - 1] : NULL;
+	if (applied) {
+		++report->applied;
+		if (bytes < 0) ++report->unknown;
+		else report->saved += bytes;
+	} else ++report->skipped;
+	printf("%lu\t%s\t%s\t", line, applied ? "applied" : "skipped", rule);
+	if (applied && bytes < 0) fputs("?", stdout);
+	else printf("%d", applied ? bytes : 0);
+	printf("\t%s\t%s\t%s\t", reason, r ? r->statement.opcode : "-", r ? r->statement.label : "");
+	if (r && r->origin_file) {
+		for (const char *p = r->origin_file; *p; ++p)
+			putchar(*p == '\t' || *p == '\r' || *p == '\n' ? ' ' : *p);
+		printf(":%lu", r->origin_line);
+	} else printf("%lu", r && r->origin_line ? r->origin_line : line);
+	putchar('\n');
 }
 
 static char *
@@ -133,6 +163,7 @@ main(int argc, char *argv[])
 	emitter_t emitter = nasm_emitter;
 	target_program_t target_program = {0};
 	source_program_t program = {0};
+	opt_report_t report = { .source = &program };
 	symbol_table_t symbols = {0};
 	const dialect_t *dialect = &asm80_dialect;
 	const char *input, *output, *state_in = NULL, *state_out = NULL, *com_map = NULL;
@@ -153,6 +184,10 @@ main(int argc, char *argv[])
 		else if (!strcmp(argv[arg], "--dialect=mac")) { dialect = &mac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=rmac")) { dialect = &rmac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=com")) binary = 1;
+		else if (!strcmp(argv[arg], "--opt-report")) {
+			target_program.report = report_decision;
+			target_program.report_context = &report;
+		}
 		else if (!strncmp(argv[arg], "--com-map=", 10) && argv[arg][10]) com_map = argv[arg] + 10;
 		else if (!strcmp(argv[arg], "--emit=asm80")) normalized = 1;
 		else if (!strcmp(argv[arg], "--emit=nasm")) { normalized = 0; render = NULL; }
@@ -166,6 +201,10 @@ main(int argc, char *argv[])
 		++arg;
 	}
 	if (argc - arg != 2) goto usage;
+	if (normalized && target_program.report) {
+		fputs("xlt88: --opt-report requires native output\n", stderr);
+		return 1;
+	}
 	if (!binary && com_map) {
 		fputs("xlt88: --com-map is only valid with --dialect=com\n", stderr);
 		return 1;
@@ -242,6 +281,8 @@ main(int argc, char *argv[])
 		fclose(state);
 		state = NULL;
 	}
+	if (target_program.report)
+		puts("record\tdecision\trule\testimated_bytes_saved\treason\topcode\tlabel\torigin");
 	if (!normalized && lower_named(&program, &symbols, target, &target_program, stderr))
 		goto cleanup;
 	out = stage_output(output, &assembly_temp);
@@ -260,6 +301,14 @@ main(int argc, char *argv[])
 		if (!symbols_write(&symbols, state)) goto cleanup;
 		if (fclose(state)) { state = NULL; perror(state_out); goto cleanup; }
 		state = NULL;
+	}
+	if (target_program.report) {
+		printf("summary\tapplied=%zu\tskipped=%zu\testimated_bytes_saved=%zu\tunpriced=%zu\n",
+		    report.applied, report.skipped, report.saved, report.unknown);
+		if (fflush(stdout) || ferror(stdout)) {
+			fputs("xlt88: cannot write optimization report\n", stderr);
+			goto cleanup;
+		}
 	}
 	if (rename(assembly_temp, output)) { perror(output); goto cleanup; }
 	if (state_out && rename(state_temp, state_out)) { perror(state_out); goto cleanup; }

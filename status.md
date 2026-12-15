@@ -23,15 +23,16 @@ IN/OUT/DI/EI/HLT have native instruction checks, not hardware-equivalence proof.
 
 ## Evidence and dependency
 
-After the word and flag optimizations, PCE in 8088 mode passed 81,536 CPU
+After the ES and word sequence optimizations, PCE in 8088 mode passed 81,536 CPU
 checks. The separate arithmetic suite passed all 70,400 cases.
 Each target and assembler combination passed 10,192 checks. The monitor
 reads back the loaded code before execution and checks the exit marker and
 result. A deliberately incorrect expected flag verifies failure reporting.
 These probes use a local console and exit fixture without booting an OS.
 
-The installed emu2 clears AF on ROL. The default CPU quick check still
-reports C6h instead of D6h on the second DOS/NASM RLC case. A standalone
+The CPU matrix defaults to PCE. The installed emu2 clears AF on ROL, RCL and RCR.
+`XLT_CPU_EMU=emu2 python3 tests/cpufinal.py --quick` reports C6h instead
+of D6h on the second DOS/NASM RLC case. A standalone
 probe reproduces the difference. See [emu2 #94](https://github.com/johnsonjh/emu2-cpm86/issues/94)
 and [Intel's flag contract](https://intel.github.io/SDM/instruction/RCL-RCR-ROL-ROR.html).
 COM passed opcode, map, state, boundary and pointer-relocation tests across
@@ -64,8 +65,14 @@ passed the tested transcript and file comparisons.
 | Word operations | Paired copies, ADD/ADC, SUB/SBB and comparisons use native word instructions where observable results agree. WASH15 SDEHL is 3 bytes. |
 | Call-site analysis | Store-free paths through eight nested calls and up to 32 balanced stack words per frame. Loops and shared returns combine caller requirements. Exact DW entries retain all flags. Unbounded jumps and uncertain stack effects remain conservative. |
 | Branch shortening | Repeated shortening, signed displacement boundaries and layout barriers tested. All eight builds encode and run the +127 and −128 cases. |
-| BDOS dispatch | Shared CP/M-86 bodies retain native fallback. Mixed services use one flag save per chain. Eligible adjacent calls share one ES save. |
-| Application measurements | VTL-2 1699 bytes, WASH15 1826, DISK7 3836. Reductions of 44, 125 and 120 instruction bytes from the measured starting build. |
+| BDOS dispatch | Shared CP/M-86 bodies retain native fallback. Mixed services use one flag save per chain. Eligible calls share one ES save across register setup. Compatible direct BDOS tail jumps share a return body. |
+| Counted loops and byte loads | Eligible BC and literal B/C loops use LOOP with a range check. LDAX uses LODSB for DS reads and retains explicit far reads. |
+| Redundant register transfers | Dead copies, equal registers at joins and through proved calls, direct byte loads and stores when A is dead. |
+| Optimization diagnostics | Native `--opt-report` lists decisions with reasons and estimated byte savings. Reported and ordinary output match across all eight test builds. |
+| Deferred auxiliary carry | Eligible loop exits and returns defer correction. DAA can test inverted AF directly. The target pass tracks whether AH holds the current flags. |
+| PSW transfers | Direct copies from AH, carry-only restores and shared full PSW returns preserve stack order. Mixed restore requirements and differing pop orders tested on all eight builds. |
+| Word sequences | Direct DE loads and operations between exchanges preserve live registers and flags. DAD merges carry before restoring the flag byte. |
+| Application measurements | VTL-2 1642 bytes, WASH15 1798, DISK7 3733. Reductions of 101, 153 and 223 instruction bytes from the measured starting build. |
 | Register, memory and PSW checks | Both translators pass the 32-state nested-call and overlapping-store test. On 96 operand probes both match every result byte. xlt88 matches 96 PSWs and XLT86 matches 51. |
 | Stack and interrupt checks | Twelve SS/SP/IF cases passed. The manual XLT86 ports enable interrupts at startup. xlt88 keeps WASH disabled and preserves the incoming DISK7 state. |
 

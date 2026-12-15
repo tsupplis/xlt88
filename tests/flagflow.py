@@ -1,6 +1,8 @@
 """Execute dead-flag optimisations and paths where auxiliary carry stays live."""
 from pathlib import Path
+import re
 import tempfile
+from arith import reference
 from toolrun import runner
 source = ''' org 100h
  lxi h,100h
@@ -297,7 +299,13 @@ with tempfile.TemporaryDirectory() as directory:
     observed = comparison(' push psw')
     assert 'cmp dx, bx' not in observed and observed.count('xor ah, 10h') == 1
     split = compare.replace(' mov a,e', 'inner: mov a,e')
-    assert comparison(' push psw', split).count('xor ah, 10h') == 2
+    # The second entry must remain callable. Only the repair and RET
+    # may be shared between the two independent byte comparisons.
+    code = comparison(' push psw', split)
+    repair = re.search(r'(l@ac\d+):\s+lahf\s+xor ah, 10h\s+sahf\s+ret', code)
+    assert repair and code.count('xor ah, 10h') == 1, code
+    assert 'cmp al, bh' in code.split(repair[0])[0]
+    assert 'cmp al, bl' in code.split('$inner:')[1] and 'jmp '+repair[1] in code.split('$inner:')[1]
     assert 'cmp dh, bh' in emitted(' mov a,d\n cmp h\n mvi a,1\n ret')
     assert 'cmp dh, bh' not in emitted(' mov a,d\n cmp h\n ret')
     assert 'cmp dh, 0' in emitted(' mov a,d\n ora a\n mvi a,1\n ret')
@@ -306,6 +314,71 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'sahf' not in emitted(saved + ' xra a\n ret')
     assert 'sahf' in emitted(saved + ' aci 0\n ret')
     assert 'sahf' in emitted(saved.replace(' push', 'save: push') + ' xra a\n ret')
+    code = emitted('loop1: dcr b\n jnz loop1\n ret')
+    assert code.index('jnz $loop1') < code.index('xor ah, 10h'), code
+    code = emitted(' sui 1\n jz save\n xra a\nsave: push psw\n ret')
+    assert code.index('xor ah, 10h') < code.index('jz $save'), code
+    assert 'xor ah' not in emitted(' sui 1\n mov d,a\n daa\n ret')
+    assert 'xor ah' in emitted(' sui 1\nother: daa\n ret')
+    assert 'xor ah' in emitted(' sui 1\n call leaf\n daa\n ret\nleaf: ret')
+    code = emitted(' inx h\n mov c,l\n dcx d\n ret')
+    assert code.count('lahf') == code.count('sahf') == 1 and 'mov cl, bl' in code
+    for action in ('push', 'pop'):
+        copy = f' {action} psw\n mov d,a\n xra a\n ret'
+        assert 'mov dh, ah' in emitted(copy)
+        assert 'mov dh, ah' not in emitted(copy.replace(' mov', 'other: mov'))
+        assert 'mov dh, ah' not in emitted(copy.replace(' xra a', ' adi 1'))
+    assert 'mov dh, ah' not in emitted(' pop psw\n mov d,a\n mvi a,0\n aci 0\n ret')
+    load = ' lhld cell\n xchg\n lxi h,0\n ret\ncell: dw 1234h'
+    assert 'mov dx, [' in emitted(load)
+    assert 'xchg bx, dx' in emitted(load.replace(' lxi h,0', ' mov a,l'))
+    assert 'xchg bx, dx' in emitted(load.replace(' xchg', 'entry: xchg'))
+    for middle, op in (('dad h', 'add dx, dx'), ('dad d', 'add dx, bx'),
+                       ('dad b', 'add dx, cx'), ('dad sp', 'add dx, sp'),
+                       ('lhld cell', 'mov dx, ['), ('shld cell', '], dx'),
+                       ('lxi h,5', 'mov dx, 5')):
+        body = ' xchg\n '+middle+'\n xchg\n ret\ncell: dw 1234h'
+        code = emitted(body)
+        assert op in code and 'xchg bx, dx' not in code, code
+        assert 'xchg bx, dx' in emitted(body.replace('\n '+middle, '\nentry: '+middle))
+        assert 'xchg bx, dx' in emitted(body.replace('\n xchg', '\nentry: xchg'))
+    assert 'xchg bx, dx' not in emitted(' xchg\n xchg\n ret')
+    assert 'xchg bx, dx' in emitted(' xchg\n lhld $\n xchg\n ret')
+    assert 'shr al' not in emitted(' pop psw\n aci 0\n ret')
+    assert 'shr al' not in emitted(' pop psw\n mvi a,0\n daa\n ret')
+    restore = ' pop h\n pop d\n pop b\n pop psw\n ret'
+    assert 'jmp l@psw' in emitted(restore + '\n' + restore)
+    assert 'jmp l@psw' not in emitted(restore + '\n org 300h\n' + restore)
+    labeled = emitted(restore + '\n' + restore.replace(' pop psw', 'entry: pop psw'))
+    assert 'pop cx' in labeled.split('$entry:')[0].split('ret')[1]
+    # A copy is redundant only when both sides agree at the join and the
+    # called routine cannot change either side. Discarding the second copy
+    # must keep the original destination live through the call.
+    join = ''' mov b,d
+ jz joined
+ nop
+joined: call outer
+ mov d,b
+ mvi b,0
+ ret
+outer: call leaf
+ ret
+leaf: inr h
+ ret'''
+    assert 'mov dh, ch' not in emitted(join)
+    assert 'mov ch, dh' in emitted(join.replace(' mvi b,0', ' nop'))
+    for changed in (join.replace(' nop', ' inr d'), join.replace('inr h', 'inr b'),
+                    join.replace('inr h', 'lxi d,3'), join.replace('inr h', 'xchg'),
+                    join.replace('inr h', 'sta 1234h'), join + '\nvector: dw joined',
+                    join.replace(' mov d,b', ' mov d,b\n inr b\n jnz joined')):
+        assert 'mov dh, ch' in emitted(changed), changed
+    overwritten = ' mov d,b\n jc next\n nop\nnext: call put\n ret\nput: mvi d,7\n ret'
+    assert 'mov dh, ch' not in emitted(overwritten)
+    assert 'mov dh, ch' in emitted(overwritten.replace('call put', 'cz put'))
+    assert 'mov dh, ch' in emitted(overwritten.replace(' nop', ' mov a,d'))
+    assert 'mov dh, ch' not in emitted(' mov d,b\n mov h,d\n mvi h,3\n mvi d,4\n ret')
+    assert 'mov al,' in emitted(' lda cell\n mov h,a\n ret\ncell: db 5')
+    assert 'mov al, dh' in emitted(' mov a,d\n stax b\n ret')
     # Two distinct entries share a conditional return. The first caller
     # observes Z, the second replaces every flag before any observation.
     shared = ''' org 100h
@@ -416,9 +489,133 @@ good: db 'WORDS OK$'
 bad: db 'WORDS FAILED$'
  end
 '''
+    # Capture both A and the complete PSW before checking the result.
+    delayed = [' org 100h']
+    def observe(value, flags):
+        delayed.extend([' push psw', ' pop b', f' cpi {value}', ' jnz failed',
+                        ' mov a,c', f' cpi {flags}', ' jnz failed'])
+
+    for lhs, rhs, entry in ((0x1000, 0x0100, 'compare'), (0x1200, 0x1201, 'compare'),
+                            (0x127f, 0x347e, 'inner')):
+        delayed += [f' lxi d,{lhs}', f' lxi h,{rhs}', ' call '+entry]
+        shift = 8 if entry == 'compare' and lhs >> 8 != rhs >> 8 else 0
+        observe(*reference('cmp', (lhs >> shift) & 255, (rhs >> shift) & 255, 2))
+    for a, b in ((0, 1), (0x11, 1), (0x10, 0x0f), (0x9a, 0), (0xff, 0x60)):
+        delayed += [f' mvi a,{a}', f' sui {b}', ' mov d,a', ' daa']
+        result, flags = reference('sub', a, b, 2)
+        observe(*reference('daa', result, 0, flags))
+    delayed += [' mvi a,17', ' mvi b,3', ' stc', 'again: dcr b', ' jnz again',
+                ' inx h', ' mov d,l', ' dcx h']
+    observe(17, reference('dcr', 1, 0, 3)[1])
+    # Keep HL and all non-carry flags live. Check both carry outcomes
+    # and distinguish the exchanged source from the destination.
+    for pair, result in (('b', 0x8002), ('d', 0x9235), ('h', 0x10002)):
+        delayed += [' lxi h,55d7h', ' push h', ' pop psw', ' lxi h,1234h',
+                    ' lxi d,8001h', ' lxi b,1', ' xchg', ' dad '+pair, ' xchg']
+        observe(0x55, 0xd6 | (result >> 16))
+        for reg, expected in (('d', result >> 8 & 255), ('e', result & 255),
+                              ('h', 0x12), ('l', 0x34)):
+            delayed += [' mov a,'+reg, f' cpi {expected}', ' jnz failed']
+    delayed += [' xchg', ' lhld srcword', ' xchg', ' xchg', ' shld dstword', ' xchg',
+                ' mov a,h', ' cpi 12h', ' jnz failed', ' mov a,l', ' cpi 34h', ' jnz failed',
+                ' lhld dstword', ' xchg', ' lxi h,0', ' mov a,d', ' cpi 0abh', ' jnz failed',
+                ' mov a,e', ' cpi 0cdh', ' jnz failed', ' lda guard', ' cpi 42', ' jnz failed']
+    delayed += [' lxi d,good', ' jmp report', 'failed: lxi d,bad', 'report: mvi c,9',
+                ' call 5', ' jmp 0', split, 'srcword: dw 0abcdh', 'dstword: dw 0', 'guard: db 42',
+                "good: db 'AC OK$'", "bad: db 'AC FAILED$'", ' end']
+    # A carry-only return must never become the shared full PSW restore.
+    # Change the pop order in the last routine so only its suffix matches.
+    saves = ' push d\n push b\n push d\n push h\n'
+    transfers = ''' org 100h
+ lxi b,1235h
+ lxi d,55d7h
+ lxi h,789ah
+ call first
+ mvi a,0
+ aci 0
+ cpi 1
+ jnz failed
+ call second
+ push psw
+ pop b
+ cpi 55h
+ jnz failed
+ mov a,c
+ cpi 0d7h
+ jnz failed
+ call third
+ push psw
+ mov e,a
+ mvi a,0
+ aci 0
+ cpi 1
+ jnz failed
+ pop psw
+ mov d,a
+ xra a
+ mov a,d
+ cpi 55h
+ jnz failed
+ cmp e
+ jnz failed
+ lxi d,55d7h
+ call fourth
+ jnc failed
+ cpi 55h
+ jnz failed
+ mov a,d
+ cpi 78h
+ jnz failed
+ mov a,l
+ cpi 0d7h
+ jnz failed
+ lxi d,good
+ jmp report
+failed: lxi d,bad
+report: mvi c,9
+ call 5
+ jmp 0
+first: push b
+ pop psw
+ ret
+second:''' + saves + restore + '\nthird:' + saves + restore + '\nfourth:' + saves + \
+        restore.replace('pop h\n pop d', 'pop d\n pop h') + """
+good: db 'PSW OK$'
+bad: db 'FAILED$'
+ end
+"""
+    # DS 0 emits no bytes. Only the jump path has already copied D to B.
+    zero_gap = """ org 100h
+ mvi b,'X'
+ mvi d,'Y'
+ xra a
+ jz other
+ mov b,d
+ jmp join
+other: nop
+ ds 0
+join: mov b,d
+ mov e,b
+ mvi c,2
+ call 5
+ jmp 0
+ end
+"""
     for target in ('msdos', 'cpm86'):
         _, build, execute = runner(work, target)
         for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+            build('zerogap', zero_gap, flavor)
+            output = execute('zerogap', timeout=4).strip()
+            assert output == b'Y', (target, flavor, output)
+            build('psw', transfers, flavor)
+            if flavor == 'nasm':
+                code = (work/'psw.asm').read_text().lower()
+                assert 'shr al' in code and 'mov dl, ah' in code and 'mov dh, ah' in code, code
+                assert 'jmp l@psw' in code.split('$third:')[1].split('$fourth:')[0], code
+            assert execute('psw').strip() == b'PSW OK', (target, flavor)
+            build('defer', '\n'.join(delayed), flavor)
+            output = execute('defer')
+            assert b'AC OK' in output and b'FAILED' not in output, (target, flavor, output)
             build('words', short, flavor)
             if flavor == 'nasm':
                 assert 'cmp dx, bx' in (work/'words.asm').read_text().lower()

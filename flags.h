@@ -18,6 +18,12 @@ enum {
 	live_all = flag_all | reg_a | reg_bc | reg_de | reg_hl
 };
 int live_plan(const source_program_t *, unsigned short **);
+/* Also return owned entry masks if requested and mark copies already
+ * satisfied on every incoming path in the caller's per-record array. */
+int register_plan(const source_program_t *, unsigned short **after,
+    unsigned short **entry, unsigned char *redundant);
+/* Only register copies may disappear. Memory accesses remain observable. */
+int unused_copy(const statement_t *, unsigned live);
 
 /* Return an owned array of live-after masks, indexed by original source
  * record. A clear bit proves that flag unobservable before replacement.

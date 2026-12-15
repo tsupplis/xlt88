@@ -268,7 +268,7 @@ def native_probes(work, report):
          reg_check+'cmp bx,{inc}\njne failed\ncmp dx,8000h\njne failed', ''),
         ('PSW save/restore around doubling and carry branch',
          'lahf\nxchg al,ah\npush ax\nshl bx,1\nxchg bx,dx\nshl bx,1\nxchg bx,dx\njnc .skip\nadd bx,cx\n.skip:\npop ax\nxchg al,ah\nsahf',
-         'lahf\nxchg al,ah\npush ax\nxchg al,ah\nadd bx,bx\nxchg bx,dx\nadd bx,bx\nxchg bx,dx\njnc .skip\nadd bx,cx\n.skip:\npop ax\nxchg al,ah\nsahf',
+         'lahf\nxchg al,ah\npush ax\nadd bx,bx\nadd dx,dx\njnc .skip\nadd bx,cx\n.skip:\npop ax\nxchg al,ah\nsahf',
          reg_check+'cmp bx,{twice}\njne failed\ncmp dx,{double}\njne failed', 'mov dx,{word}'),
         ('Byte stores through SI versus DI, odd address and neighbours',
          'mov si,bx\nmov [si],al\nmov al,[si]',

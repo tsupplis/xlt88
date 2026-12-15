@@ -3,6 +3,14 @@
 
 #include "target.h"
 
+void
+target_note(const target_program_t *program, unsigned long line, const char *rule,
+    int applied, int bytes, const char *reason)
+{
+	if (program->report)
+		program->report(program->report_context, line, rule, applied, bytes, reason);
+}
+
 static char *
 copy_text(const char *text)
 {
@@ -40,6 +48,7 @@ append_event(void *context, const output_t *event)
 	output = &program->events[program->count++];
 	memset(output, 0, sizeof(*output));
 	output->kind = event->kind;
+	output->source_line = program->source_line;
 	output->short_branch = event->short_branch;
 	output->text = copy_text(event->text);
 	if (event->text && !output->text)
@@ -51,6 +60,7 @@ append_event(void *context, const output_t *event)
 		dest->value = source->value;
 		dest->use_es = source->use_es;
 		dest->save_only = source->save_only;
+		dest->loop_counter = source->loop_counter;
 		dest->source_line = source->source_line;
 		dest->text = copy_text(source->text);
 		if (source->text && !dest->text)

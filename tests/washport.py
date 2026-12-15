@@ -53,9 +53,12 @@ wp_ready:
     text = text.replace(start, helper + start)
     # Preserve emitter-generated memory operands and any location anchors.
     begin = text.index(label('copy4') + ':')
-    end = text.index(';CHECK IF ANY MEMORY FOR COPY AT ALL', begin)
+    # wp_count computes the final count. Replace the decrement and zero
+    # test together because LOOP can combine both in a single instruction.
+    end = text.index(';THERE IS MEMORY FOR BUFFER', begin)
     end = text.rfind('\n', begin, end) + 1
     block = text[begin:end]
+    assert re.search(r'(?m)^\s*(?:loop|jnz)\s+' + re.escape(label('copy6')) + r'\s*$', block)
     operand = re.search(r'mov bx,\s*(.*?)\s*;START ADDRESS OF BUFFER', block)[1]
     anchors = ''.join(line + '\n' for line in block.splitlines() if ' equ ' in line)
     replacement = f'''{label('copy4')}:
@@ -68,9 +71,12 @@ wp_count:
 \tmov cl,7
 \tshr ax,cl
 \tmov cx,ax
+\tor cx,cx
+\tjnz {label('copy6')}
 '''
     text = text[:begin] + replacement + text[end:]
-    operand = re.search(r'mov bx,\s*(.*?)\s*;POINTER TO CURRENT LOAD POINT IN FNLIST', text)[1]
+    # LHLD followed by XCHG can load the pointer directly into DX.
+    operand, = re.findall(r'mov (?:bx|dx),[ \t]*([^\n;]+?)[ \t]*;POINTER TO CURRENT LOAD POINT IN FNLIST', text)
     guard = f'''
 \tpush ax
 \tpush dx

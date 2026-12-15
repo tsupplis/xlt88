@@ -57,6 +57,11 @@ Native lowering borrows a source view with per-record transfer bindings.
 Emission, selector propagation, flag analysis and FCB checks share those
 destinations. An optional backend preparation hook emits program-specific
 support once, such as private DOS directory search state.
+Code labels referenced by DW items, including through EQU expressions,
+can also be entered indirectly. At those labels the incoming service
+selector and far-pointer provenance are unknown even with a direct predecessor.
+Subsequent instructions can establish new facts. Computed offsets still
+require review.
 After an unconditional jump, comments and EQU definitions do not create an
 independent path into the target. A zero-width ALIGN before an instruction
 preserves register facts. Native code padding uses NOPs so sequential
@@ -104,9 +109,63 @@ join before a single auxiliary-carry correction. Interior entries, including
 numeric branch targets, and directives prevent folding. Source comments
 remain in order. These rewrites never widen memory operations.
 
+Register-copy analysis intersects known byte equalities at control-flow
+joins. Callee entries and records following layout barriers start empty,
+since a directive such as DS 0 can fall through to a branch target.
+A balanced call preserves facts only for
+registers it passes through without reading. Unknown calls discard all facts,
+and unbounded entries disable this analysis. Once a copy proves redundant,
+call summaries and liveness account for the original destination surviving
+the removed write. Dead register copies no longer keep their sources live.
+Memory accesses remain observable. An LDA or STAX can bypass A only when
+the next use cannot observe its value.
+
+A BC decrement followed by a bytewise OR and JNZ can use the zero flag
+from DEC CX if both successors discard A and the flags. A literal byte
+counter can use CX when the loop has a single entry, its body leaves BC
+alone and the exit discards the other byte and non-carry flags. A zero
+byte count means 256 iterations. Only these marked decrements can become
+LOOP, after the target pass proves rel8 reach. LDAX can use LODSB for DS
+reads because SI is scratch after the load for either direction flag value.
+Far reads keep the explicit ES override.
+
+The CLI optionally supplies a borrowed optimization observer on the target
+program. The builder copies each source ordinal into its target events,
+so shortening decisions can be mapped back to the expanded source. Only
+the CLI formats reports. The observer never selects a rewrite.
+
+After a byte subtraction, comparison or decrement, native AF can represent
+the inverse of source AC along a single fall-through path. A conditional
+jump can skip correction if AC is dead at the destination. A conditional
+return can correct only on its taken arm if AC is dead on fall-through.
+Compatible returns in one ORG region jump to a common correction and RET,
+without an extra stack write. Calls, labels and other possible entries
+require correction before the boundary. DAA can test inverted AF directly.
+
+The target pass distinguishes a canonical AH image (fixed bits 1/3/5)
+from one that also matches the current native flags. Word steps preserve
+the saved image but invalidate the match until SAHF. A move that leaves
+AH intact preserves both facts. Labels and unknown operations end the proof.
+
 The PSW lowering always performs the source stack transfer. A corrected
-AH can feed an adjacent PUSH PSW directly if no flags remain live. It restores A
-and flags only when needed. AND may borrow DL when E is dead. DAA may borrow
+AH can feed PUSH PSW directly. It restores A and flags only when needed.
+In stack byte order, AH contains A and AL contains the flags. A following
+register copy can read AH if it is the last use of A and a POP does not
+need to restore flags. When only carry is live, shifting AL right once
+restores bit zero to CF. These partial restores cannot serve as shared
+returns. Within each ORG region, the first full POP PSW and RET can also
+serve later returns with matching suffixes of up to three pair pops.
+Interior entries stop matching. A jump leaves the stack layout unchanged.
+
+A single-entry XCHG pair can cancel around DAD, LHLD, SHLD or LXI H.
+The middle instruction operates on DX, with DAD sources remapped to match
+the exchanged pairs. Location-dependent operands and the special memory
+limit step stay separate. A load followed by just one XCHG can target DX
+only when both bytes of HL are dead after the exchange. If non-carry flags
+are live, DAD shifts the saved AH right, adds the words, then rotates the
+new carry into bit zero of AH. SAHF restores all five flags last.
+
+AND may borrow DL when E is dead. DAA may borrow
 DX when both D and E are dead. The branch pass measures from the end of the
 prospective short instruction, excludes removed transfers and repeats until
 no more branches shrink. Fixed DB items and scalar DW items count toward
@@ -114,8 +173,11 @@ distance. Variable layout, DW strings and ambiguous labels block shortening.
 
 The CP/M-86 backend marks ES saves for services that ignore incoming ES.
 The target pass can keep the original save on the stack across register
-argument moves. Labels, memory accesses, SP or ES use and control transfers
-stop the pass. Functions 27 and 31 still return their native ES:BX.
+moves, arithmetic and flag operations. Labels, memory accesses, stack or
+ES use and control transfers stop the pass. Functions 27 and 31 still
+return their native ES:BX. Within one ORG region, direct JMP 5 sites can
+share a native service and RET if the backend certifies identical bodies.
+Guarded dispatch and straight-line CALL 5 chains keep their local bodies.
 
 Review implicit page alignment, low-byte pointer arithmetic, numeric/code
 pointers, inline return-address data, self-modification, SS:SP/DI/EI, native

@@ -81,6 +81,8 @@ flow_far_reads(const source_program_t *source, const long *functions,
 		const flow_node_t *node = &graph.nodes[i];
 		if (node->target >= 0) in[node->target].incoming = 1;
 		if (node->kind == flow_indirect) indirect = 1;
+		/* Vector entries cannot inherit ES provenance from direct edges. */
+		if (source->bindings[i].indirect_entry) merge(&in[i], 0);
 	}
 	for (size_t i = 0; i < n; ++i) {
 		const statement_t *s = &source->records[i].statement;

@@ -1,7 +1,8 @@
 """Execute near/far conditional branches on each emitter and OS."""
 from pathlib import Path
+import subprocess
 import tempfile
-from toolrun import runner
+from toolrun import runner, exe
 source = ''' org 100h
  mvi b,5
 again: dcr b
@@ -40,11 +41,124 @@ message: db 'LIMITS OK$'
 '''
 inline = limits.replace(' nop\n' * 127 + 'forward:',
                         " db '" + 'x'*60 + "',0\n db '" + 'y'*60 + "',1,2\n dw 0,1\nforward:")
+counted = ''' org 100h
+ lxi d,bytes
+ lxi h,0
+ lxi b,3
+again: ldax d
+ inx d
+ mov l,a
+ dcx b
+ mov a,b
+ ora c
+ jnz again
+ mov a,l
+ cpi 33h
+ jnz failed
+ mov a,c
+ ora b
+ jnz failed
+ lxi h,0
+ stc
+ mvi c,0
+bytecnt: inx h
+ dcr c
+ jnz bytecnt
+ mvi b,0
+ jnc nocarry
+ mov a,h
+ cpi 1
+ jnz failed
+ mov a,l
+ ora c
+ jnz failed
+ lda bytes
+ mov b,a
+ mvi a,0
+ lxi d,slot
+ mov a,b
+ stax d
+ xra a
+ lda slot
+ cpi 11h
+ jnz failed
+ mov d,b
+ jz joined
+ nop
+joined: call leaf
+ mov b,d
+ mov a,b
+ cpi 11h
+ jnz failed
+ lxi d,good
+ jmp report
+nocarry: xra a
+failed: lxi d,bad
+report: mvi c,9
+ call 5
+ jmp 0
+leaf: inr h
+ ret
+slot: db 0
+bytes: db 11h,22h,33h,44h
+good: db 'LOOP OK$'
+bad: db 'FAILED$'
+ end
+'''
 with tempfile.TemporaryDirectory() as directory:
     work=Path(directory)
+    command,_,_=runner(work,'msdos')
+
+    def trace(body):
+        (work/'test.80').write_text(' org 100h\n'+body+'\n end\n')
+        report = command([str(exe), '--opt-report', 'test.80', 'test.asm']).decode()
+        return (work/'test.asm').read_text(), report
+
+    tail = ' dcx b\n mov a,c\n ora b\n jnz top\n'
+    for gap in (126, 127):
+        code, report = trace('top:\n' + ' nop\n'*gap + tail + ' xra a\n ret')
+        assert ('loop $top' in code) == (gap == 126), code
+        assert ('\tapplied\tloop\t' if gap == 126 else '\tskipped\tloop\t') in report
+    for use in (' push psw', ' mov d,a', ' jc observe\nobserve: nop'):
+        code, report = trace('top: nop\n' + tail + use + '\n xra a\n ret')
+        assert 'loop $top' not in code and '\tskipped\tword-counter\t' in report
+    code, report = trace('top: nop\n' + tail.replace(' mov a,c', 'entry: mov a,c') + ' xra a\n ret')
+    assert 'loop $top' not in code and 'another entry' in report
+    byte = ' mvi b,3\ntop: inx h\n dcr b\n jnz top\n'
+    code, report = trace(byte+' mvi c,1\n xra a\n ret')
+    assert 'loop $top' in code and 'mov cx, 03h' in code
+    for body, reason in ((byte+' xra a\n ret', 'other half'),
+                         (byte+' mvi c,1\n push psw\n ret', 'decrement flags'),
+                         (' jz top\n'+byte+' mvi c,1\n xra a\n ret', 'another entry')):
+        code, report = trace(body)
+        assert 'loop $top' not in code and reason in report, report
+    original = (work/'test.asm').read_bytes()
+    rejected = subprocess.run(
+        [str(exe), '--opt-report', '--emit=asm80', 'test.80', 'test.asm'],
+        cwd=work, capture_output=True, timeout=5)
+    assert rejected.returncode == 1 and b'requires native' in rejected.stderr
+    assert (work/'test.asm').read_bytes() == original
     for target in ('msdos','cpm86'):
-        _,build,execute=runner(work,target)
+        command,build,execute=runner(work,target)
         for flavor in ('nasm','asm86','masm3','drasm86'):
+            build('count',counted,flavor)
+            suffix = '.a86' if flavor in ('asm86','drasm86') else '.asm'
+            plain = (work/('count'+suffix)).read_bytes()
+            options = [str(exe),'--target='+target,'--emit='+flavor,'--opt-report']
+            trace_text = command(options+['count.80','traced'+suffix]).decode()
+            assert plain == (work/('traced'+suffix)).read_bytes()
+            rows = trace_text.splitlines()
+            assert all(len(row.split('\t')) == 8 for row in rows[:-1])
+            assert 'registers already equal' in trace_text, trace_text
+            for rule in ('direct-load', 'direct-store', 'word-counter', 'byte-counter'):
+                assert '\tapplied\t'+rule+'\t' in trace_text, trace_text
+            assert sum('\tapplied\tloop\t' in row for row in rows) == 2, trace_text
+            assert '5\tapplied\tlodsb\t1\t' in trace_text, trace_text
+            estimates = [row.split('\t')[3] for row in rows[1:-1] if '\tapplied\t' in row]
+            assert 'applied='+str(len(estimates)) in rows[-1]
+            total = sum(int(n) for n in estimates if n != '?')
+            assert 'estimated_bytes_saved='+str(total)+'\t' in rows[-1]
+            assert b'LOOP OK' in execute('count'), (target,flavor)
             build('branch',source,flavor)
             assert b'BRANCH OK' in execute('branch'), (target,flavor)
             build('limits',limits,flavor)

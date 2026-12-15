@@ -52,6 +52,8 @@ bound(const output_t *event)
 	switch (event->kind) {
 	case output_instruction:
 		if (condition(event) >= 0) return event->short_branch ? 2 : 5;
+		if (!strcmp(op, "loop")) return 2;
+		if (!strcmp(op, "lodsb")) return 1;
 		{
 			static const char *const known[] = {
 				"mov", "add", "adc", "sub", "sbb", "cmp", "inc", "dec",
@@ -114,16 +116,16 @@ bound(const output_t *event)
 	}
 }
 
-static int
-fits(const target_program_t *program, size_t from, const output_t *branch)
+static const char *
+range_problem(const target_program_t *program, size_t from, const output_t *branch)
 {
 	size_t i, found = program->count, low, high;
 	int distance = 0;
 	for (i = 0; i < program->count; ++i) if (matches(branch, &program->events[i])) {
-		if (found != program->count) return 0;
+		if (found != program->count) return "ambiguous branch target";
 		found = i;
 	}
-	if (found == program->count) return 0;
+	if (found == program->count) return "no local branch target";
 	/* rel8 is relative to the end of the new two-byte instruction.
 	 * In a forward fold the old JMP disappears from the gap. */
 	low = found < from ? found + 1 : from + 1;
@@ -131,9 +133,16 @@ fits(const target_program_t *program, size_t from, const output_t *branch)
 	for (i = low; i < high; ++i) {
 		if (&program->events[i] == branch) continue;
 		int size = bound(&program->events[i]);
-		if (size < 0 || (distance += size) > (found < from ? 126 : 127)) return 0;
+		if (size < 0) return "variable layout prevents a rel8 proof";
+		if ((distance += size) > (found < from ? 126 : 127)) return "distance bound exceeds rel8 range";
 	}
-	return 1;
+	return NULL;
+}
+
+static int
+fits(const target_program_t *program, size_t from, const output_t *branch)
+{
+	return !range_problem(program, from, branch);
 }
 
 static size_t
@@ -165,14 +174,27 @@ is_instruction(const output_t *event, const char *name)
 	return event->kind == output_instruction && !strcmp(event->text, name);
 }
 
+/* While the saved ES is on the stack, SP and ES differ from their
+ * source-level values. Arithmetic on ordinary registers and flag images
+ * cannot observe either one. Keep memory and implicit stack uses out. */
 static int
-argument_move(const output_t *event)
+segment_neutral(const output_t *event)
 {
-	const operand_t *dst = &event->operands[0], *src = &event->operands[1];
-	if (!is_instruction(event, "mov") || dst->kind != operand_register ||
-	    same(dst->text, "sp") || same(dst->text, "es") || same(dst->text, "ss")) return 0;
-	return src->kind == operand_immediate || src->kind == operand_expression ||
-	    (src->kind == operand_register && !same(src->text, "sp") && !same(src->text, "es"));
+	static const char *const operations[] = {
+		"mov", "xchg", "add", "adc", "sub", "sbb", "cmp", "inc", "dec",
+		"and", "or", "xor", "test", "not", "rol", "ror", "rcl", "rcr",
+		"shl", "shr", "lahf", "sahf", "stc", "cmc", "clc", "nop"
+	};
+	if (event->kind != output_instruction) return 0;
+	for (size_t i = 0; i < 2; ++i) {
+		const operand_t *arg = &event->operands[i];
+		if (arg->kind == operand_immediate || arg->kind == operand_expression) continue;
+		if (arg->kind != operand_register || same(arg->text, "sp") ||
+		    same(arg->text, "es") || same(arg->text, "ss")) return 0;
+	}
+	for (size_t i = 0; i < sizeof(operations)/sizeof(*operations); ++i)
+		if (is_instruction(event, operations[i])) return 1;
+	return 0;
 }
 
 /* Keep the saved segment on the stack across register-only setup.
@@ -186,14 +208,16 @@ coalesce_segment_saves(target_program_t *program)
 		if (!is_instruction(pop, "pop") || pop->operands[0].kind != operand_register ||
 		    !same(pop->operands[0].text, "es")) continue;
 		size_t j = next(program, i);
-		while (j < program->count && argument_move(&program->events[j])) j = next(program, j);
+		while (j < program->count && segment_neutral(&program->events[j])) j = next(program, j);
 		if (j == program->count) continue;
 		output_t *push = &program->events[j];
 		if (is_instruction(push, "push") && push->operands[0].save_only &&
 		    push->operands[0].kind == operand_register && same(push->operands[0].text, "es")) {
+			target_note(program, push->source_line, "share-es", 1, 2, "register setup leaves saved ES untouched");
 			clear_event(pop);
 			clear_event(push);
-		}
+		} else target_note(program, pop->source_line, "share-es", 0, 0,
+		    "no compatible save before the next barrier");
 	}
 }
 
@@ -207,9 +231,27 @@ word_step(const output_t *event)
 	     !strcmp(op->text, "dx") || !strcmp(op->text, "sp"));
 }
 
+/* MOV, including indirect byte transfers, preserves native flags. Exclude
+ * writes to AX or AH because the saved image must also survive. */
+static int
+flag_neutral(const output_t *event)
+{
+	const operand_t *dst = &event->operands[0];
+	return is_instruction(event, "nop") || (is_instruction(event, "mov") &&
+	    (dst->kind != operand_register || (!same(dst->text, "ax") && !same(dst->text, "ah"))));
+}
+
+static size_t
+next_flag_event(const target_program_t *program, size_t i)
+{
+	do {
+		i = next(program, i);
+	} while (i < program->count && flag_neutral(&program->events[i]));
+	return i;
+}
+
 /* LAHF fixes AH bits 1/3/5 to 1/0/0. Immediate changes confined to flag
- * bits retain that representation, so SAHF followed by LAHF need not read
- * it again. Do not infer anything through labels or other AH writers. */
+ * bits retain that representation. */
 static int
 canonical_flags(const output_t *event)
 {
@@ -225,16 +267,23 @@ canonical_flags(const output_t *event)
 static void
 reuse_flag_image(target_program_t *program)
 {
+	/* A canonical image can outlive a change to native flags. Only SAHF
+	 * makes it current again. Untrusted AH (e.g. POP PSW) may contain
+	 * different reserved bits, even immediately after SAHF. */
+	int canonical = 0, current = 0;
 	for (size_t i = 0; i < program->count; ++i) {
-		size_t cursor, following;
-		if (!is_instruction(&program->events[i], "lahf")) continue;
-		cursor = next(program, i);
-		while (cursor < program->count && canonical_flags(&program->events[cursor]))
-			cursor = next(program, cursor);
-		if (cursor == program->count || !is_instruction(&program->events[cursor], "sahf")) continue;
-		following = next(program, cursor);
-		if (following < program->count && is_instruction(&program->events[following], "lahf"))
-			clear_event(&program->events[following]);
+		output_t *event = &program->events[i];
+		if (event->kind == output_comment || event->kind == output_line_end ||
+		    flag_neutral(event) || condition(event) >= 0) continue;
+		if (is_instruction(event, "lahf")) {
+			if (current) {
+				target_note(program, event->source_line, "reuse-ah", 1, 1, "AH already holds the current flags");
+				clear_event(event);
+			}
+			canonical = current = 1;
+		} else if (is_instruction(event, "sahf")) current = canonical;
+		else if (word_step(event) || canonical_flags(event)) current = 0;
+		else canonical = current = 0;
 	}
 }
 
@@ -247,46 +296,86 @@ defer_flag_restore(target_program_t *program)
 	for (size_t i = 0; i < program->count; ++i) {
 		size_t cursor;
 		if (!is_instruction(&program->events[i], "sahf")) continue;
-		cursor = next(program, i);
+		cursor = next_flag_event(program, i);
 		if (cursor == program->count || !word_step(&program->events[cursor])) continue;
 		do {
-			cursor = next(program, cursor);
+			cursor = next_flag_event(program, cursor);
 		} while (cursor < program->count && word_step(&program->events[cursor]));
-		if (cursor < program->count && is_instruction(&program->events[cursor], "sahf"))
+		if (cursor < program->count && is_instruction(&program->events[cursor], "sahf")) {
+			target_note(program, program->events[i].source_line, "defer-sahf", 1, 1, "word step does not read flags");
 			clear_event(&program->events[i]);
+		}
 	}
 }
 
-/* LAHF establishes a canonical AH flag image. Consecutive word increments
- * and decrements can share that image: they neither read flags nor touch AH.
- * Labels and every other instruction terminate the proof. */
+/* Word steps separated by flag-neutral moves can share the saved image.
+ * Labels and unrecognized instructions terminate the proof. */
 static void
 coalesce_flags(target_program_t *program)
 {
 	for (size_t i = 0; i < program->count; ++i) {
 		size_t cursor;
 		if (!is_instruction(&program->events[i], "lahf")) continue;
-		cursor = next(program, i);
+		cursor = next_flag_event(program, i);
 		while (cursor < program->count) {
 			output_t *event = &program->events[cursor];
 			if (word_step(event)) {
-				cursor = next(program, cursor);
+				cursor = next_flag_event(program, cursor);
 				continue;
 			}
 			if (is_instruction(event, "sahf")) {
-				size_t following = next(program, cursor);
-				size_t step = following < program->count ? next(program, following) : program->count;
+				size_t following = next_flag_event(program, cursor);
+				size_t step = following < program->count ? next_flag_event(program, following) : program->count;
 				if (step < program->count && is_instruction(&program->events[following], "lahf") &&
 				    word_step(&program->events[step])) {
+					target_note(program, event->source_line, "share-flags", 1, 2, "word steps preserve the saved AH image");
 					clear_event(event);
 					clear_event(&program->events[following]);
-					cursor = next(program, following);
+					cursor = step;
 					continue;
 				}
 			}
 			break;
 		}
 	}
+}
+
+/* Only marked decrements have a proof that the flags can be discarded.
+ * The original JNZ is emitted as JZ skip / JMP target / skip. Measure
+ * the replacement at DEC, including the two bytes of LOOP itself. */
+static int
+counted_loops(target_program_t *program)
+{
+	for (size_t i = 0; i < program->count; ++i) {
+		output_t *dec = &program->events[i];
+		if (!dec->operands[0].loop_counter || !is_instruction(dec, "dec")) continue;
+		size_t test = next(program, i);
+		size_t jump = test < program->count ? next(program, test) : program->count;
+		size_t label = jump < program->count ? next(program, jump) : program->count;
+		if (label == program->count || !is_instruction(&program->events[test], "jz") ||
+		    !is_instruction(&program->events[jump], "jmp") ||
+		    !matches(&program->events[test], &program->events[label])) {
+			target_note(program, dec->source_line, "loop", 0, 0, "no adjacent JNZ");
+			continue;
+		}
+		const char *problem = range_problem(program, i, &program->events[jump]);
+		if (problem) {
+			target_note(program, dec->source_line, "loop", 0, 0, problem);
+			continue;
+		}
+		char *name = malloc(sizeof("loop"));
+		if (!name) return 0;
+		strcpy(name, "loop");
+		unsigned long line = dec->source_line;
+		clear_event(dec);
+		clear_event(&program->events[test]);
+		output_t *transfer = &program->events[jump];
+		free((void *)transfer->text);
+		transfer->text = name;
+		transfer->short_branch = 1;
+		target_note(program, line, "loop", 1, 1, "CX countdown fits a short branch");
+	}
+	return 1;
 }
 
 static int
@@ -298,8 +387,10 @@ shorten_branches(target_program_t *program)
 		int code = condition(branch);
 		size_t jump, label;
 		if (code < 0) {
-			if (!branch->short_branch && is_instruction(branch, "jmp") && fits(program, i, branch))
+			if (!branch->short_branch && is_instruction(branch, "jmp") && fits(program, i, branch)) {
+				target_note(program, branch->source_line, "short-jmp", 1, 1, "target fits rel8");
 				branch->short_branch = changed = 1;
+			}
 			continue;
 		}
 		jump = next(program, i);
@@ -319,8 +410,10 @@ shorten_branches(target_program_t *program)
 				branch->operands[operand] = transfer->operands[operand];
 			}
 			free((void *)transfer->text);
+			int saved = transfer->short_branch ? 2 : 3;
 			memset(transfer, 0, sizeof(*transfer));
 			transfer->kind = output_line_end;
+			target_note(program, branch->source_line, "fold-jump", 1, saved, "conditional target fits rel8");
 			branch->short_branch = changed = 1;
 		} else if (!branch->short_branch && fits(program, i, branch)) {
 			branch->short_branch = changed = 1;
@@ -337,9 +430,18 @@ target_shrink(target_program_t *program)
 	coalesce_flags(program);
 	reuse_flag_image(program);
 	defer_flag_restore(program);
+	if (!counted_loops(program)) return 0;
 	/* Each success removes a JMP or permanently marks a branch short. */
 	do {
 		changed = shorten_branches(program);
 	} while (changed > 0);
+	if (program->report) {
+		for (size_t i = 0; i < program->count; ++i) {
+			const output_t *event = &program->events[i];
+			if (event->short_branch || (condition(event) < 0 && !is_instruction(event, "jmp"))) continue;
+			const char *problem = range_problem(program, i, event);
+			if (problem) target_note(program, event->source_line, "short-jmp", 0, 0, problem);
+		}
+	}
 	return changed == 0;
 }

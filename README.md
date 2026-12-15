@@ -39,6 +39,29 @@ CP/M packaging uses `bin2cmd output.com output.cmd`. Tested assemblers: ASM86
 Legacy output uses CRLF + final Ctrl-Z; NASM uses LF. Fixed-origin expansion
 must fit. Legacy name collisions/invalid expressions fail before replacement.
 
+## Inspect optimizations
+
+```sh
+./xlt88 --dialect=m80 --target=cpm86 --opt-report examples/wash15.asm wash.a86 > wash.tsv
+```
+
+`--opt-report` writes tab-separated decisions to standard output. Assembly
+still goes to the requested file and warnings go to standard error. Use a
+separate report file. The option requires native output.
+
+Each row gives the expanded source record, decision, rule, estimated
+instruction bytes saved, reason, opcode, label and original location when
+available. Lowering decisions precede target optimizations, so records can
+appear more than once or out of order. For example, a word countdown can
+eliminate a four-byte zero test and then save another byte with `LOOP`.
+
+The final summary counts applied and skipped decisions. Estimates compare
+each rewrite with its local fallback. A skipped decision contributes zero.
+`?` indicates an unpriced rewrite, excluded from the byte sum. The sum
+does not predict the difference from a previous build, an assembler's
+final layout or a change in execution time. Check the exit status before
+using a report. Failed translations can produce partial output on stdout.
+
 ## Intermediate ASM80 (CP/M ASM)
 
 `--emit=asm80` emits normalized CP/M ASM source before CPU/OS lowering, with macro
@@ -76,7 +99,7 @@ stronger in integrated macro reading, DOS targeting and assembler choice.
 | Area | XLT86 | xlt88 | Advantage / consequence |
 | --- | --- | --- | --- |
 | Optimization analysis | Global register/flag liveness | Byte-register and flag liveness, bounded direct-call summaries, branch shortening and targeted OS/FCB analyses | **XLT86: smaller instruction streams in the three measured cases**; semantic and speed superiority are not established |
-| Optimization controls and inspection | Block traces and return-flag assumptions | No comparable user-facing trace or return-contract controls | **XLT86** for inspecting/tuning translation |
+| Optimization controls and inspection | Block traces and return-flag assumptions | `--opt-report` lists decisions, reasons and local byte estimates | xlt88 explains generated code. XLT86 also offers return-contract controls |
 | Memory models | Overlapping 8080 model, compact model and segment controls | Shared 8080-model layout; RMAC sections flattened; no compact-model output | **XLT86** for separate code/data layouts |
 | Macro programs | Requires externally expanded macro/repeat source | Built-in M80/MAC/RMAC expansion within documented subsets | **xlt88**: fewer preparation steps; unsupported dialect semantics must fail |
 | DOS targeting | No DOS backend documented | 27/39 source BDOS functions mapped to DOS, including directory names and first-extent counts | **xlt88**: a capability XLT86 does not provide; incomplete coverage remains |
@@ -99,11 +122,11 @@ listings, cross-checked with initialized H86 byte totals; no timing claim is mad
 
 | Program | Fresh XLT86 instruction bytes | xlt88 instruction bytes | Runtime comparison / adjustments |
 | --- | ---: | ---: | --- |
-| VTL-2 | 1,626 | 1,699 | Console and script transcripts match. No reference port edits |
-| WASH15 | 1,672 | 1,826 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes. Raw output has two assembly errors |
-| DISK7 | 3,440 | 3,836 | Browsing, free-space and copying match. XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
+| VTL-2 | 1,626 | 1,642 | Console and script transcripts match. No reference port edits |
+| WASH15 | 1,672 | 1,798 | Five scenarios match after XLT86 SS/interrupt and PNAME-access fixes. Raw output has two assembly errors |
+| DISK7 | 3,440 | 3,733 | Browsing, free-space and copying match. XLT86 needs SS setup and five ES edits. xlt88 infers the five reads |
 
-VTL-2 has 129 versus 56 bytes of ORG padding. Both loaded spans round to 1,936
+VTL-2 has 129 versus 113 bytes of ORG padding. Both loaded spans round to 1,936
 bytes despite the instruction difference. WASH15 and DISK7 each add 15 initialized
 and 149 reserved bytes in xlt88's BDOS reset adapter; this implements source OS
 behaviour and must not be counted as gratuitous optimizer overhead. Reports
@@ -124,8 +147,8 @@ classifies flag, register, OS-adapter and native-port differences in all three.
 Sharing equivalent guarded CP/M-86 service bodies saves 19 WASH bytes while
 retaining the original selector checks and native fallback.
 
-On identical inputs VTL-2 saves 44 instruction bytes, WASH15 saves 125 and
-DISK7 saves 120 against the starting build. These figures include the cost
+On identical inputs VTL-2 saves 101 instruction bytes, WASH15 saves 153 and
+DISK7 saves 223 against the starting build. These figures include the cost
 of clearing observable auxiliary carry after OR and XOR. The return analysis
 removes two auxiliary-carry corrections in WASH15 and three in DISK7.
 Exact DW vectors retain all flags at their destinations. Other routines
@@ -133,8 +156,13 @@ can now use their callers' requirements through loops and balanced saves.
 Paired byte operations can now use native word instructions. WASH15's
 SDEHL drops from 13 to 3 bytes because its callers need the word result
 and can discard A and the flags. Byte comparisons can share the final AC
-correction, and nearby CP/M-86 services can share an ES save.
-VTL-2 now uses 46 LAHF and 46 SAHF instructions, compared with 32 of each in
+correction, and nearby CP/M-86 services can share an ES save. Compatible
+BDOS tail jumps can share a service and return. Word loads, stores and
+additions can operate directly on DE when surrounding exchanges cancel.
+The translator can defer auxiliary-carry correction until a loop exits,
+share it across returns and reuse saved flags across ordinary moves.
+Identical PSW restores can share a return sequence while retaining every
+stack transfer. VTL-2 now uses 36 LAHF and 36 SAHF instructions, with 32 of each in
 XLT86. Mixed BDOS dispatch chains save flags once across all selector tests.
 The [audit](compare.md) separates earlier adapter costs from these savings.
 
@@ -165,15 +193,16 @@ through `cpm_xlt86` (`XLT86` overrides the wrapper path).
 ## Tests and documentation
 
 `make` builds the translator from this directory with the system C toolchain.
-`make test` uses Python 3, emu2, bin2cmd and the assembler tools above on PATH.
+`make test` uses Python 3, emu2, pce-ibmpc, bin2cmd and the assembler tools above on PATH.
 Normalized-source and application comparisons also call `cpm_asm80` and
 `cpm_xlt86`. See tests/toolrun.py for overrides. `make corpus` inventories
 examples. `make vtlbench` compares VTL-2. To save a report, run
 `python3 tests/vtlbench.py vtlbench.md`. Keep repository Markdown within 800 lines total.
 
-`python3 tests/cpufinal.py --pce --quick` checks 64 RLC cases on each build.
-Omit `--quick` for the CPU matrix. `XLT_CPU_EMU=pce-ibmpc make test` selects
-PCE for that test alone. PCE runs in 8088 mode with no BIOS or disk image.
+`python3 tests/cpufinal.py --quick` checks 64 RLC cases on each build.
+Omit `--quick` for the CPU matrix. Both commands and `make test` default to
+PCE for this matrix alone. Set `XLT_CPU_EMU=emu2` to reproduce the
+[rotate discrepancy](status.md). PCE runs in 8088 mode with no BIOS or disk image.
 The [test fixture](tests/pce8088.asm) handles only console output and exit.
 
 [Status and evidence](status.md) · [Architecture](design.md) ·

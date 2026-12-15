@@ -13,9 +13,9 @@ import tempfile
 
 # Permit an explicitly selected CPU-validation emulator without changing the
 # emulator used by the native console/filesystem suites (see status.md).
-cpu = os.environ.get("XLT_CPU_EMU", "")
+cpu = os.environ.get("XLT_CPU_EMU") or "pce-ibmpc"
 use_pce = Path(cpu).name == "pce-ibmpc"
-if cpu and not use_pce:
+if not use_pce:
     os.environ["EMU2"] = cpu
 
 from arith import BATCH, fixture

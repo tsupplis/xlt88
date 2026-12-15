@@ -48,6 +48,14 @@ pair_mask(const char *name)
 	return 0;
 }
 
+int
+unused_copy(const statement_t *stmt, unsigned live)
+{
+	if (strcmp(stmt->opcode, "mov")) return 0;
+	unsigned dst = byte_mask(stmt->first), src = byte_mask(stmt->second);
+	return dst && src && (dst == src || !(live & dst));
+}
+
 /* Model source operands, including address reads. Reading both sides of
  * XCHG conservatively avoids needing a permutation in call summaries. */
 static effects_t
@@ -273,8 +281,104 @@ return_masks(const source_program_t *source, const flow_graph_t *graph,
 	return changed;
 }
 
+/* Each row lists byte registers known to equal that register. Joins
+ * intersect the incoming proofs. Missing predecessors are not evidence. */
+typedef struct copies {
+	unsigned char row[7], reached;
+} copies_t;
+
+static int
+merge_copies(copies_t *to, copies_t from)
+{
+	if (!to->reached) {
+		*to = from;
+		return 1;
+	}
+	int changed = 0;
+	for (int i = 0; i < 7; ++i) {
+		if (to->row[i] & ~from.row[i]) changed = 1;
+		to->row[i] &= from.row[i];
+	}
+	return changed;
+}
+
+static void
+forget(copies_t *state, unsigned mask)
+{
+	unsigned bytes = mask / reg_a;
+	for (int i = 0; i < 7; ++i) {
+		if (bytes & (1u << i)) state->row[i] = 0;
+		else state->row[i] &= ~bytes;
+	}
+}
+
+/* Preserve only untouched registers across a proved call. A read may
+ * also be a read/modify/write, so pass alone cannot establish identity.
+ * Callee entries start empty even for a single known caller. */
+static int
+copy_plan(const source_program_t *source, const flow_graph_t *graph, effects_t *steps,
+    const call_summary_t *summary, unsigned char *redundant)
+{
+	const copies_t empty = { .reached = 1 };
+	copies_t *in = calloc(source->count ? source->count : 1, sizeof(*in));
+	if (!in) return -1;
+	int changed, removed = 0;
+	for (size_t i = 0; i < source->count; ++i) {
+		const flow_node_t *node = &graph->nodes[i];
+		if (node->kind == flow_call && node->target >= 0) in[node->target] = empty;
+		if (source->bindings[i].indirect_entry) in[i] = empty;
+		/* A layout barrier can emit no bytes (DS 0). A direct edge to
+		 * the next record cannot prove equality on that fall-through. */
+		if (node->kind == flow_barrier && i + 1 < source->count) in[i+1] = empty;
+	}
+	do {
+		changed = 0;
+		for (size_t i = 0; i < source->count; ++i) {
+			const flow_node_t *node = &graph->nodes[i];
+			const statement_t *s = &source->records[i].statement;
+			if (!in[i].reached) in[i] = empty;
+			copies_t out = in[i];
+			if (node->kind == flow_branch && node->target >= 0)
+				changed |= merge_copies(&in[node->target], out);
+			else if (node->kind == flow_call) {
+				if (node->target < 0 || !balanced(summary[node->target])) out = empty;
+				else {
+					call_summary_t callee = summary[node->target];
+					forget(&out, callee.read | (live_all & ~callee.pass));
+				}
+			} else if (node->kind == flow_next) {
+				if (!strcmp(s->opcode, "mov")) {
+					unsigned dst = byte_mask(s->first), src = byte_mask(s->second);
+					if (dst && dst != src) {
+						forget(&out, dst);
+						for (int j = 0; j < 7; ++j) {
+							if (dst == ((unsigned)reg_a << j)) out.row[j] |= src / reg_a;
+							if (src == ((unsigned)reg_a << j)) out.row[j] |= dst / reg_a;
+						}
+					}
+				} else forget(&out, steps[i].use | steps[i].kill);
+			}
+			if (node->next >= 0) changed |= merge_copies(&in[node->next], out);
+		}
+	} while (changed);
+	for (size_t i = 0; i < source->count; ++i) {
+		const statement_t *s = &source->records[i].statement;
+		if (strcmp(s->opcode, "mov")) continue;
+		unsigned dst = byte_mask(s->first), src = byte_mask(s->second);
+		for (int j = 0; j < 7; ++j) {
+			if (dst != ((unsigned)reg_a << j) || !(in[i].row[j] & (src / reg_a))) continue;
+			redundant[i] = 1;
+			steps[i] = (effects_t){0};
+			removed = 1;
+		}
+	}
+	free(in);
+	return removed;
+}
+
 int
-live_plan(const source_program_t *source, unsigned short **after)
+register_plan(const source_program_t *source, unsigned short **after,
+    unsigned short **entry, unsigned char *redundant)
 {
 	size_t count = source->count;
 	unsigned short *before = calloc(count ? count : 1, sizeof(*before));
@@ -286,6 +390,7 @@ live_plan(const source_program_t *source, unsigned short **after)
 	int changed;
 
 	*after = NULL;
+	if (entry) *entry = NULL;
 	if (!steps || !before || !result || !summary || !flow_build(source, &graph) ||
 	    (bounded_entries(source, &graph) && !(paths = calloc(count ? count : 1, sizeof(*paths))))) {
 		free(steps);
@@ -302,6 +407,22 @@ live_plan(const source_program_t *source, unsigned short **after)
 			steps[i] = effects(&source->records[i].statement);
 	}
 	call_summaries(source, &graph, summary, steps);
+	if (redundant) {
+		memset(redundant, 0, count);
+		int copies = paths ? copy_plan(source, &graph, steps, summary, redundant) : 0;
+		if (copies < 0) {
+			free(paths);
+			free(steps);
+			free(before);
+			free(result);
+			free(summary);
+			flow_destroy(&graph);
+			return 0;
+		}
+		/* Removing a write can make the old destination live, including
+		 * across calls. Recompute the summaries before removing dead copies. */
+		if (copies) call_summaries(source, &graph, summary, steps);
+	}
 	/* Start conservatively live. A value becomes dead only once every
 	 * successor proves it overwritten before observation; loops converge. */
 	do {
@@ -332,8 +453,12 @@ live_plan(const source_program_t *source, unsigned short **after)
 					entry = summary[node->target].read | (live & summary[node->target].pass);
 				live = !strcmp(op, "call") ? entry : live | entry;
 			}
-			else if (node->kind == flow_next)
-				live = steps[i].use | (live & ~steps[i].kill);
+			/* A removed copy no longer keeps its own input live. Iterate
+			 * this proof across branch joins and caller continuations. */
+			else if (node->kind == flow_next) {
+				if (!unused_copy(stmt, live))
+					live = steps[i].use | (live & ~steps[i].kill);
+			}
 			else if (!is_branch && !(paths && node->kind == flow_return)) live = live_all;
 			if ((is_branch || node->kind == flow_call || node->kind == flow_return) && node->conditional)
 				live |= tested_flag(op);
@@ -342,11 +467,18 @@ live_plan(const source_program_t *source, unsigned short **after)
 	} while (changed);
 	free(paths);
 	free(steps);
-	free(before);
+	if (entry) *entry = before;
+	else free(before);
 	free(summary);
 	flow_destroy(&graph);
 	*after = result;
 	return 1;
+}
+
+int
+live_plan(const source_program_t *source, unsigned short **after)
+{
+	return register_plan(source, after, NULL, NULL);
 }
 
 int

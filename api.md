@@ -78,6 +78,11 @@ copied back without CR, caller bounds preserved. Capacity 255 reports an error
 and exits. Editing and CR completion follow DOS. emu2's buffer-capacity behavior
 differs from DOS, so native interactive overflow acceptance remains unverified.
 
+At a code label referenced by DW, a direct predecessor alone cannot establish
+the BDOS selector. If C remains unknown, CP/M-86 emits a native call with a
+warning and DOS rejects translation. Setting C after entry restores the
+usual service-specific lowering.
+
 Dedicated memory selector candidates are runtime-guarded, not alias proofs.
 An unmatched CP/M-86 selector passes through; DOS terminates. Known services
 retain their adaptations. Function 46 is outside the CP/M 2.2 entry set.

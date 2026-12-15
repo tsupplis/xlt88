@@ -21,16 +21,77 @@ good: db 'POINTER OK$'
 bad: db 'POINTER FAILED$'
  end
 '''
+# The direct edge has a far result, but the DW entry supplies a DS pointer.
+# Put a different byte one paragraph later to catch an erroneous ES prefix.
+vector = """ org 100h
+ xra a
+ jz ind
+ mvi c,31
+ call 5
+ jmp rd
+ind: lhld vec
+ push h
+ lxi h,msg
+ ret
+rd: mov e,m
+ mvi c,2
+ call 5
+ jmp 0
+vec: dw rd
+msg: db 'Y000000000000000X'
+ end
+"""
+
+
+def distinct_es(assembly):
+    result, count = re.subn(r'(?im)^(\$ind:|sind:)', r'\1\n mov ax,ds\n inc ax\n mov es,ax\n', assembly)
+    assert count == 1
+    return result
+
+
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     _, build, execute = runner(work, 'cpm86')
-    for middle, saves in (('', 1), ('entry: nop\n', 2), (' push h\n', 2),
-                          (' mov b,m\n', 2), (' sphl\n', 2), ('entry:\n', 2)):
+    setup = ' xra a\n adi 1\n mov e,a\n xchg\n inx h\n'
+    for middle, saves in (('', 1), (setup, 1), ('entry: nop\n', 2), (' push h\n', 2),
+                          (' mov b,m\n', 2), (' sphl\n', 2), ('entry:\n', 2),
+                          (' inx sp\n', 2), (' dad sp\n', 2), (' cmp m\n', 2)):
         build('saves', ' org 100h\n mvi c,26\n call 5\n' + middle +
               ' lxi d,80h\n mvi c,20\n call 5\n ret\n end\n', 'nasm')
         code = (work/'saves.asm').read_text().lower()
         assert code.count('push es') == code.count('pop es') == saves, code
+    tails = """ org 100h
+ mvi e,'X'
+ call put
+ lxi d,msg
+ call print
+ jmp 0
+put: mvi c,2
+ jmp 5
+print: mvi c,9
+ jmp 5
+msg: db 'TAIL$'
+ end
+"""
+    for changed in (tails.replace('c,9', 'c,6'), tails.replace('c,9', 'c,31'),
+                    tails.replace('print:', ' org 300h\nprint:')):
+        build('tails', changed, 'nasm')
+        assert 'jmp l@svr' not in (work/'tails.asm').read_text().lower()
     for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+        suffix = '.a86' if flavor in ('asm86', 'drasm86') else '.asm'
+        for text in (vector, vector.replace('dw rd', 'dw rd,ind'),
+                     vector.replace('dw rd', 'dw rd+0'),
+                     vector.replace('dw rd', 'dw ptr\nptr equ rd+0')):
+            build('vecptr', text, flavor, patch=distinct_es)
+            output = execute('vecptr', timeout=4).strip()
+            assert output == b'Y', (flavor, output)
+        build('tails', tails, flavor)
+        code = (work/('tails'+suffix)).read_text().lower()
+        assert code.count('push es') == code.count('pop es') == 1, code
+        assert execute('tails').strip() == b'XTAIL', flavor
+        build('chain', ' org 100h\n mvi c,11\n call 5\n mvi c,25\n jmp 5\n end\n', flavor)
+        code = (work/('chain'+suffix)).read_text().lower()
+        assert code.count('push es') == code.count('pop es') == 1, code
         # Console status and current drive need no input files or keystrokes.
         # Force both services to clobber ES even if the emulator preserves it.
         def check_shared_save(assembly):
@@ -53,10 +114,11 @@ with tempfile.TemporaryDirectory() as directory:
  jne {prefix}failed
 ''' + after
 
-        build('saves', source.replace('FUNCTION', '11\n call 5\n mvi c,25'),
-              flavor, patch=check_shared_save)
-        output = execute('saves')
-        assert b'POINTER OK' in output and b'FAILED' not in output, (flavor, output)
+        for middle in ('', setup):
+            build('saves', source.replace('FUNCTION', '11\n call 5\n'+middle+' mvi c,25'),
+                  flavor, patch=check_shared_save)
+            output = execute('saves')
+            assert b'POINTER OK' in output and b'FAILED' not in output, (flavor, output)
 
         # A join with an ordinary pointer, a half overwrite and a later
         # service all invalidate automatic segment selection.

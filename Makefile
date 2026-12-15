@@ -102,7 +102,7 @@ test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog te
 
 .PHONY: all clean test
 
-xlt88.o target.o: target.h
+xlt88.o target.o trans.o: target.h
 
 xlt88.o trans.o symbols.o state.o norm8080.o: symbols.h
 symbols.o state.o: dialect.h

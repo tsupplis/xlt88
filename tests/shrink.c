@@ -46,7 +46,8 @@ fixture(int gap, int barrier, int backward, int folded)
 	assert(target_shrink(&program)); /* A second pass remains valid. */
 	target_destroy(&program);
 }
-/* Flag-image sharing must stop before any observer or AH modification. */
+/* A non-step still requires the restore. The image after SAHF is
+ * already current in either case, even if a PUSH follows. */
 static void
 flag_fixture(const char *second, int removed)
 {
@@ -60,8 +61,23 @@ flag_fixture(const char *second, int removed)
 	instruction(&out, "sahf", no_operand, no_operand);
 	assert(target_shrink(&program));
 	assert((program.events[2].kind == output_line_end) == removed);
-	assert((program.events[3].kind == output_line_end) == removed);
+	assert(program.events[3].kind == output_line_end);
 	assert(target_shrink(&program));
+	target_destroy(&program);
+}
+
+static void
+saved_image(const char *dst, int restored, int reuse)
+{
+	target_program_t program = {0};
+	emitter_t out = target_builder(&program);
+	instruction(&out, "lahf", no_operand, no_operand);
+	instruction(&out, "inc", operand(operand_register, "bx"), no_operand);
+	if (restored) instruction(&out, "sahf", no_operand, no_operand);
+	instruction(&out, "mov", operand(operand_register, dst), value(operand_immediate, 1));
+	instruction(&out, "lahf", no_operand, no_operand);
+	assert(target_shrink(&program));
+	assert((program.events[program.count-1].kind == output_line_end) == reuse);
 	target_destroy(&program);
 }
 
@@ -102,6 +118,10 @@ restore_fixture(const char *op, const char *reg, int label, int removed)
 int
 main(void)
 {
+	saved_image("al", 1, 1);
+	saved_image("al", 0, 0);
+	saved_image("ah", 1, 0);
+	saved_image("ax", 1, 0);
 	restore_fixture("inc", "bx", 0, 1);
 	restore_fixture("dec", "dx", 0, 1);
 	restore_fixture("inc", "ax", 0, 0);
