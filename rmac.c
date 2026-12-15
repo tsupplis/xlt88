@@ -36,61 +36,13 @@ directive(source_record_t *record)
 	strcpy(record->statement.comment, "; RMAC module/section directive");
 }
 
-/* Relocation algebra follows RMAC: only adding an absolute displacement or
- * subtracting matching relocation types is legal. This pass checks types,
- * while the shared layout pass later evaluates the concrete placed values. */
-static int expression_type(const source_program_t *, const unsigned char *,
-    const expr_t *, size_t, unsigned);
-
-static int
-symbol_type(const source_program_t *source, const unsigned char *sections,
-    const char *name, unsigned depth)
-{
-	for (size_t i = 0; i < source->count; ++i) {
-		const statement_t *stmt = &source->records[i].statement;
-		if (!symbol_equal(stmt->label, name)) continue;
-		if (strcmp(stmt->opcode, "equ")) return sections[i];
-		const char *error;
-		expr_t *tree = expr_parse(stmt->first, NULL, NULL, 0, &error);
-		const expr_t *value = tree;
-		/* The shared MAC preprocessor wraps EQU/SET in a word-size mask. */
-		if (tree && tree->kind == expr_binary && tree->op == expr_and &&
-		    tree->right->kind == expr_integer && tree->right->integer == 65535)
-			value = tree->left;
-		int type = expression_type(source, sections, value, i, depth + 1);
-		expr_destroy(tree);
-		return type;
-	}
-	return -1;
-}
-
-static int
-expression_type(const source_program_t *source, const unsigned char *sections,
-    const expr_t *tree, size_t record, unsigned depth)
-{
-	int left, right;
-	if (!tree || depth > 64) return -1;
-	if (tree->kind == expr_integer || tree->kind == expr_string) return 0;
-	if (tree->kind == expr_location) return sections[record];
-	if (tree->kind == expr_symbol) return symbol_type(source, sections, tree->text, depth + 1);
-	left = expression_type(source, sections, tree->left, record, depth + 1);
-	if (left < 0) return -1;
-	if (tree->kind == expr_unary) return left == 0 ? 0 : -1;
-	right = expression_type(source, sections, tree->right, record, depth + 1);
-	if (right < 0) return -1;
-	if (tree->kind == expr_list) return left || right ? 1 : 0;
-	if (tree->op == expr_plus) return left && right ? -1 : left + right;
-	if (tree->op == expr_minus) return !right ? left : left == right ? 0 : -1;
-	return !left && !right ? 0 : -1;
-}
-
 static int
 check_expression(const source_program_t *source, const unsigned char *sections,
     const char *text, size_t record, int absolute)
 {
 	const char *error;
 	expr_t *tree = expr_parse(text, NULL, NULL, 1, &error);
-	int type = expression_type(source, sections, tree, record, 0);
+	int type = relocation_type(source, sections, tree, record, 0);
 	expr_destroy(tree);
 	return type >= 0 && (!absolute || !type);
 }
@@ -115,7 +67,7 @@ public_names(const source_program_t *source, const unsigned char *sections,
 			while (isspace((unsigned char)*p)) ++p;
 			if (!n || isdigit((unsigned char)name[0]) || (*p && *p != ','))
 				return "invalid RMAC PUBLIC symbol list";
-			if (symbol_type(source, sections, name, 0) < 0)
+			if (relocation_symbol(source, sections, name, 0) < 0)
 				return "RMAC PUBLIC symbol must be defined in this module";
 			for (size_t k = 0; k < *count; ++k)
 				if (!strncmp(names[k], name, 6) && strcmp(names[k], name))
@@ -135,7 +87,7 @@ place(source_program_t *program)
 {
 	unsigned char *sections = calloc(program->count ? program->count : 1, 1);
 	source_record_t *ordered = NULL;
-	int section = 1, absolute = 0, relocatable = 0;
+	int section = section_code, absolute = 0, relocatable = 0, declared = 0;
 	size_t end = program->count, used = 0;
 	char public_symbols[1024][17];
 	size_t public_count = 0;
@@ -150,7 +102,8 @@ place(source_program_t *program)
 			if (stmt->label[0] || stmt->first[0] || stmt->second[0]) {
 				record->problem = "RMAC section labels/operands require explicit placement"; goto rejected;
 			}
-			section = !strcmp(op, "aseg") ? 0 : !strcmp(op, "cseg") ? 1 : 2;
+			declared = 1;
+			section = !strcmp(op, "aseg") ? 0 : !strcmp(op, "cseg") ? section_code : section_data;
 			sections[i] = section;
 			directive(record);
 			continue;
@@ -189,7 +142,7 @@ place(source_program_t *program)
 		}
 		if (!relocatable || !*op) continue;
 		if (!strcmp(op, "equ")) {
-			if (symbol_type(program, sections, stmt->label, 0) >= 0) continue;
+			if (relocation_symbol(program, sections, stmt->label, 0) >= 0) continue;
 		} else if (!strcmp(op, "lxi")) {
 			if (check_expression(program, sections, stmt->second, i, 0)) continue;
 		} else if (!strcmp(op, "mvi")) {
@@ -208,6 +161,9 @@ place(source_program_t *program)
 		} else continue;
 		record->problem = "invalid or unresolved RMAC relocation expression"; goto rejected;
 	}
+	if (declared)
+		for (size_t i = 0; i < end; ++i)
+			program->records[i].section = sections[i] ? sections[i] : section_absolute;
 	if (!relocatable) { free(sections); return 1; }
 	ordered = calloc(program->count ? program->count : 1, sizeof(*ordered));
 	if (!ordered) { free(sections); return 0; }

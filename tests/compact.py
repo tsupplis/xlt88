@@ -1,0 +1,186 @@
+"""CP/M-86 compact CMD layout, execution, and rejection before replacement."""
+from pathlib import Path
+import subprocess
+import tempfile
+from toolrun import assembler, exe, gencmd, root, runner
+
+explicit = """ name ('TWO')
+ public start,text
+ dseg
+table: dw text,start,other-start
+ cseg
+start: lhld table
+ mov a,h
+ cpi 1
+ jnz fail
+ mov a,l
+ cpi 6
+ jnz fail
+ xchg
+ call other
+fail: jmp 0
+ dseg
+text: db 'EXPLICIT$'
+ cseg
+other: mvi c,9
+ call 5
+ ret
+ dseg
+tail: ds 1024
+ end start
+"""
+
+automatic = """ org 100h
+start: jmp main
+first:
+ db 42
+ align 4
+ptrs: dw text,first,$
+last equ $
+main: lda first
+ cpi 42
+ jnz fail
+ lxi h,last-ptrs
+ mov a,l
+ cpi 6
+ jnz fail
+ lhld ptrs
+ shld saved
+ lhld saved
+ xchg
+ mvi c,9
+ call 5
+fail: jmp 0
+text: db 'INFERRED$'
+saved: ds 2
+ end start
+"""
+
+with tempfile.TemporaryDirectory() as directory:
+    work = Path(directory)
+    command, build, execute = runner(work, 'cpm86')
+
+    def translate(name, source, dialect='asm80', options=(), fail=None):
+        src, out = work/(name+'.80'), work/(name+'.a86')
+        src.write_bytes(source if isinstance(source, bytes) else source.encode())
+        out.write_bytes(b'preserve')
+        args = [str(exe), '--target=cpm86', '--dialect='+dialect, '--model=compact',
+                *options, str(src), str(out)]
+        result = subprocess.run(args, capture_output=True, timeout=12)
+        if fail:
+            assert result.returncode == 1 and fail in result.stderr.lower(), (name, result.stderr)
+            assert out.read_bytes() == b'preserve', name
+        else:
+            assert result.returncode == 0, (name, result.stderr)
+        return out.read_bytes()
+
+    def compact(name, source, dialect='asm80'):
+        asm = translate(name, source, dialect)
+        assert b'\tdseg' in asm.lower() and asm.endswith(b'\x1a')
+        log = command([assembler, name])
+        assert b'NUMBER OF ERRORS:   0' in log and b'ERROR NO:' not in log, log
+        command([gencmd, name])
+        image = (work/(name+'.cmd')).read_bytes()
+        assert image[0] == 1 and image[9] == 2 and image[18] == 0, (name, image[:27])
+        code, data = [16*int.from_bytes(image[i:i+2], 'little') for i in (1, 10)]
+        assert code and data >= 256 and len(image) >= 128+code+data, (name, code, data, len(image))
+        assert image[128+code:384+code] == bytes(256)
+        return image[128:128+code], image[128+code:128+code+data]
+
+    code, data = compact('explicit', explicit, 'rmac')
+    assert data[256:260] == b'\x06\x01\x00\x00' and data[262:271] == b'EXPLICIT$'
+    assert 0 < int.from_bytes(data[260:262], 'little') < len(code)
+    assert len(data) >= 271+1024 and execute('explicit', timeout=5).strip() == b'EXPLICIT'
+    # Explicit code storage must stay in CS even though DB normally
+    # identifies data. Multiple switches must resume the same two counters.
+    code, data = compact('csdata', """ cseg
+start: jmp begin
+tag: db 'INCODE'
+ dseg
+message: db 'INDATA$'
+ cseg
+begin: lxi d,message
+ mvi c,9
+ call 5
+ jmp 0
+ end start
+""", 'rmac')
+    assert b'INCODE' in code and b'INCODE' not in data and data[256:263] == b'INDATA$'
+    assert execute('csdata', timeout=5).strip() == b'INDATA'
+    print('3A: RMAC sections, independent origins, offsets, BSS and execution passed', flush=True)
+
+    code, data = compact('auto', automatic)
+    assert data[256:260] == b'*\0\0\0' and data[260:266] == b'\x0a\x01\x00\x01\x08\x01'
+    assert data[266:275] == b'INFERRED$' and execute('auto', timeout=5).strip() == b'INFERRED'
+    for dialect in ('asm80', 'm80', 'mac'):
+        name = 'hi'+dialect
+        compact(name, (root/'examples/hello.asm').read_bytes(), dialect)
+        assert execute(name, timeout=5).strip() == b'Hello, world from Assembler!'
+    compact('copy', (root/'tests/copy.asm').read_bytes())
+    payload = bytes(range(251))*67
+    (work/'in.dat').write_bytes(payload)
+    assert b'COPY OK' in execute('copy', 'in.dat', 'out.dat', timeout=6)
+    assert (work/'out.dat').read_bytes() == payload + bytes(-len(payload) % 128)
+    compact('empty', ' org 100h\n jmp 0\n end\n')
+    assert not execute('empty', timeout=4).strip()
+    print('3B: inferred strings, pointer tables, alignment, direct memory and file copy passed', flush=True)
+
+    # Translation expands DAA. The source fits 64 KiB but its native code
+    # and data combined do not. Execute through the jump and read high data.
+    big = ' org 100h\n jmp begin\n' + ' daa\n'*220 + """begin: lxi d,msg
+ mvi c,9
+ call 5
+ jmp 0
+arena: ds 58000
+msg: db 'LARGE$'
+ end
+"""
+    code, data = compact('big', big)
+    assert len(code)+len(data) > 65536 and data[58256:58262] == b'LARGE$'
+    assert execute('big', timeout=5).strip() == b'LARGE'
+    print('3B: executed large image, code and data bytes', len(code), len(data), flush=True)
+
+    # Evaluate reservations in DS, including its initial 100h offset. The
+    # final initialized byte brings this group to the tested GENCMD limit.
+    code, data = compact('limit', """ org 100h
+ lxi d,msg
+ mvi c,9
+ call 5
+ jmp 0
+buf: db 1
+ ds $-buf
+ msgsize equ 7
+ ds 62799-2-msgsize
+msg: db 'BOUNDS$'
+ end
+""")
+    assert len(data) == 63056 and data[-8:] == b'BOUNDS$\0'
+    assert execute('limit', timeout=5).strip() == b'BOUNDS'
+
+    for i, (src, reason) in enumerate((
+        (' nop\nmsg: db 1\n jmp 0', b'fall'),
+        (' call show\n db 1\nshow: ret', b'inline'),
+        ('again: lda again\n jmp 0', b'code'),
+        ('again: lxi h,again\n mov a,m\n jmp 0', b'code'),
+        ('again: lhld ptr\n mov a,m\n jmp 0\nptr: dw again', b'code'),
+        (' lxi h,1234h\n mov a,m\n jmp 0', b'address'),
+        ('again: jmp 0\nsize: dw size-again', b'segment'),
+        (' lda 345h\n jmp 0', b'address'),
+        (' jmp 0\n org 200h\nbytes: db 1', b'org'),
+        (' jmp 0\nbytes: ds 65281', b'segment'),
+        (' jmp 0\nbytes: ds 65280', b'segment'),
+        (' jmp 0\nbytes: ds 62800', b'segment'),
+        (' jmp 0\nbytes: ds 62847', b'segment'),
+        (' jmp 0\n'+' daa\n'*1300, b'segment'),
+        (' mvi c,13\n call 5\n jmp 0', b'inline'),
+        (' pchl', b'pchl'),
+    )):
+        translate('bad'+str(i), ' org 100h\n'+src+'\n end\n', fail=reason)
+    translate('wrong', ' dseg\nbad: ret\n end\n', 'rmac', fail=b'dseg')
+    for opt in ('--target=msdos', '--emit=nasm', '--emit=masm3', '--emit=drasm86',
+                '--emit=asm80', '--dialect=com'):
+        translate('badopt', automatic, options=(opt,), fail=b'compact')
+    build('same', explicit, 'asm86', dialect='rmac')
+    default = (work/'same.a86').read_bytes()
+    assert translate('same', explicit, 'rmac', ('--model=8080',)) == default
+    print('Compact rejection, atomic outputs and flat compatibility passed')

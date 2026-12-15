@@ -44,6 +44,8 @@ typedef struct backend {
 	 * Slots are one-based and belong to this translation only. */
 	void (*prepare_sequential)(const emitter_t *, unsigned slots);
 	int (*sequential_call)(const emitter_t *, long, unsigned long site, unsigned slot);
+	/* Maximum supported bytes per compact group. Zero disables this model. */
+	long compact_limit;
 } backend_t;
 
 extern const backend_t msdos_backend;

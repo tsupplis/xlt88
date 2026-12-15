@@ -44,8 +44,8 @@ byte_register(const operand_t *op)
 /* Upper bounds for generated 8086 instructions, shared by all renderers.
  * Allow a segment override and a full displacement on direct addresses.
  * Unknown instructions and variable-size layout events remain barriers. */
-static int
-bound(const output_t *event)
+int
+target_byte_bound(const output_t *event)
 {
 	const char *op = event->text;
 	const operand_t *first = &event->operands[0], *second = &event->operands[1];
@@ -132,7 +132,7 @@ range_problem(const target_program_t *program, size_t from, const output_t *bran
 	high = found < from ? from : found;
 	for (i = low; i < high; ++i) {
 		if (&program->events[i] == branch) continue;
-		int size = bound(&program->events[i]);
+		int size = target_byte_bound(&program->events[i]);
 		if (size < 0) return "variable layout prevents a rel8 proof";
 		if ((distance += size) > (found < from ? 126 : 127)) return "distance bound exceeds rel8 range";
 	}

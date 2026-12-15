@@ -127,6 +127,9 @@ write_nasm(void *context, const output_t *event)
 			fprintf(out, "\t%s%s", *event->text == ';' ? "" : "; ", event->text);
 		break;
 	case output_line_end: fputc('\n', out); break;
+	case output_data_segment:
+		fputs("%error compact segment requires ASM86\n", out);
+		break;
 	case output_error_comment:
 		fprintf(out, "; xlt88 error on source line %lu\n", (unsigned long)first->value);
 		break;

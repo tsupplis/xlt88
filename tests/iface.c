@@ -99,6 +99,15 @@ main(void)
 		assert(!memcmp(&program.records[i].statement,
 		    &reparsed.records[i].statement, sizeof(statement_t)));
 	assert(symbols_build(&program, &symbols, stderr));
+	{
+		target_program_t split = { .compact = 1 };
+		assert(lower_named(&program, &symbols, &msdos_backend, &split, assembly));
+		assert(!split.count);
+		assert(!lower_named(&program, &symbols, &cpm86_backend, &split, stderr));
+		assert(asm86_render(&split, assembly, stderr));
+		assert(!masm_render(&split, assembly, assembly));
+		target_destroy(&split);
+	}
 	assert(!lower_named(&program, &symbols, &msdos_backend, &dos, stderr));
 	assert(!lower_named(&program, &symbols, &cpm86_backend, &cpm, stderr));
 	symbols_destroy(&symbols);

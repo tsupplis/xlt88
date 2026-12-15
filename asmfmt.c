@@ -11,7 +11,7 @@ typedef struct asm_name {
 } asm_name_t;
 typedef struct asm_context {
 	FILE *out;
-	int masm, relocatable;
+	int masm, relocatable, compact;
 	int memory_byte;
 	asm_name_t *names;
 	size_t count;
@@ -177,8 +177,15 @@ write_asm86(void *context, const output_t *event)
 	switch (event->kind) {
 	case output_header:
 		fprintf(out, "; xlt88 target: %s\n", event->text);
+		if (ctx->compact) {
+			fputs("\tcseg\n\torg 0\n", out);
+			break;
+		}
 		fputs(ctx->masm ? "x_code segment para public 'CODE'\nassume cs:x_code,ds:x_code,es:x_code,ss:x_code\norg 100h\nx_entry:\n" : "\tcseg\n\torg 100h\n", out);
 		if (ctx->relocatable) fputs("x_entry:\n", out);
+		break;
+	case output_data_segment:
+		fputs("\tdseg\n\torg 100h\n", out);
 		break;
 	case output_instruction: {
 		unsigned long memory = ctx->memory;
@@ -309,6 +316,11 @@ asmfmt_render(const target_program_t *program, FILE *out, FILE *diagnostics, asm
 	asm_context_t ctx = { .out = out, .masm = masm, .relocatable = flavor == asm_flavor_drasm86 };
 	emitter_t emitter = { &ctx, write_asm86 };
 	size_t i, j;
+	if (program->compact && flavor != asm_flavor_asm86) {
+		fputs("xlt88: compact layout requires ASM86\n", diagnostics);
+		return 0;
+	}
+	ctx.compact = program->compact;
 	ctx.names = calloc(program->count ? program->count : 1, sizeof(*ctx.names));
 	if (!ctx.names) return 0;
 	for (i = 0; i < program->count; ++i) if (program->events[i].kind == output_label) {
@@ -343,6 +355,9 @@ asmfmt_render(const target_program_t *program, FILE *out, FILE *diagnostics, asm
 		}
 	}
 	if (!target_write(program, &emitter)) ctx.failed = 1;
+	/* GENCMD sizes each group from initialized bytes in H86. Anchor the
+	 * end of DSEG even for an empty group or a trailing RB declaration. */
+	if (ctx.compact) fputs("\tdb 0\n", out);
 	for (i = 0; i < ctx.count; ++i) if (ctx.names[i].equ) finish_equ(&ctx, i);
 	ctx.memory = 0;
 	for (i = 0; i < program->count; ++i) for (j = 0; j < 2; ++j) {

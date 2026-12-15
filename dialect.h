@@ -11,6 +11,10 @@ typedef struct statement {
 	char comment[256];
 } statement_t;
 
+/* Explicit RMAC placement survives section grouping. Other readers leave
+ * the section unspecified for the native placement pass. */
+enum source_section { section_auto, section_code, section_data, section_absolute };
+
 typedef struct source_record {
 	statement_t statement;
 	char text[255]; /* Reader text for lexical macro substitution. */
@@ -18,6 +22,7 @@ typedef struct source_record {
 	unsigned long line; /* Stable expanded-record ordinal for current passes. */
 	unsigned long origin_line;
 	char *origin_file; /* Owned; NULL for stream-only sources. */
+	enum source_section section;
 } source_record_t;
 
 /* Optional, borrowed layout facts for a native translation. Raw and

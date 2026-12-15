@@ -2,6 +2,7 @@
 #define regions_h
 
 #include "symbols.h"
+#include "target.h"
 
 /* Owns an emission order of original record indices. Source IDs and addresses
  * are unchanged. Fixed regions may be sorted, never relocated or overlaid. */
@@ -9,9 +10,12 @@ typedef struct region_plan {
 	size_t *order;
 	size_t count;
 	int reordered;
+	size_t code_count; /* Compact layout switches to data at this position. */
 } region_plan_t;
 
 int regions_build(const source_program_t *, const symbol_table_t *, region_plan_t *, FILE *);
+int compact_regions(const source_program_t *, const symbol_table_t *, region_plan_t *, FILE *);
+int compact_fits(const source_program_t *, const symbol_table_t *, const target_program_t *, long, FILE *);
 void regions_destroy(region_plan_t *);
 
 #endif

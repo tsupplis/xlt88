@@ -25,7 +25,8 @@ typedef struct operand {
 /* output_alignment takes the boundary and an optional fill byte (default zero). */
 typedef enum output_kind {
 	output_header, output_instruction, output_label, output_internal_definition, output_equate, output_data_bytes,
-	output_data_words, output_reserve_bytes, output_alignment, output_origin, output_comment, output_line_end, output_error_comment
+	output_data_words, output_reserve_bytes, output_alignment, output_origin, output_comment, output_line_end, output_error_comment,
+	output_data_segment
 } output_kind_t;
 
 typedef struct output {

@@ -37,6 +37,11 @@ long symbol_number(const char *);
 long symbol_value(const symbol_table_t *, const char *);
 int symbol_equal(const char *, const char *);
 long source_size(const statement_t *, const symbol_table_t *, long);
+/* Sections are indexed by record. Return 0 for an absolute expression,
+ * section_code or section_data for a relocatable offset, -1 on conflict.
+ * The depth argument starts at zero and bounds nested EQU expansion. */
+int relocation_type(const source_program_t *, const unsigned char *, const expr_t *, size_t, unsigned);
+int relocation_symbol(const source_program_t *, const unsigned char *, const char *, unsigned);
 int symbols_layout(const source_program_t *, symbol_table_t *, FILE *);
 int symbols_eval(const symbol_table_t *, const char *, long, long *);
 int symbols_read(symbol_table_t *, FILE *, FILE *);

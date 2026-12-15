@@ -101,6 +101,7 @@ usage(FILE *out)
 	    "  xlt88 --dialect=mac --emit=asm80 source.mac review.asm\n"
 	    "\nOptions:\n"
 	    "  --target=msdos|cpm86                  Operating system (default: msdos)\n"
+	    "  --model=8080|compact                 Flat (default) or split CP/M-86 ASM86 output\n"
 	    "  --dos-sequential                     Separate DOS FCBs for reviewed sequential I/O\n"
 	    "  --dialect=asm80|m80|mac|rmac|com      Input reader (default: asm80, CP/M ASM)\n"
 	    "  --emit=nasm|asm86|masm3|drasm86|asm80  Override output assembler\n"
@@ -180,6 +181,8 @@ main(int argc, char *argv[])
 		if (!strncmp(argv[arg], "--emit=", 7)) explicit_emit = 1;
 		if (!strcmp(argv[arg], "--target=msdos")) target = &msdos_backend;
 		else if (!strcmp(argv[arg], "--target=cpm86")) target = &cpm86_backend;
+		else if (!strcmp(argv[arg], "--model=8080")) target_program.compact = 0;
+		else if (!strcmp(argv[arg], "--model=compact")) target_program.compact = 1;
 		else if (!strcmp(argv[arg], "--dos-sequential")) sequential = 1;
 		else if (!strcmp(argv[arg], "--dialect=asm80")) { dialect = &asm80_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=m80")) { dialect = &m80_dialect; binary = 0; }
@@ -224,6 +227,11 @@ main(int argc, char *argv[])
 	if (!explicit_emit) {
 		const char *extension = strrchr(output, '.');
 		if (extension && !strcasecmp(extension, ".a86")) render = asm86_render;
+	}
+	if (target_program.compact && (!target->compact_limit || binary ||
+	    normalized || render != asm86_render)) {
+		fputs("xlt88: --model=compact requires text input, --target=cpm86 and ASM86 output (.a86 or --emit=asm86)\n", stderr);
+		goto cleanup;
 	}
 	if (same_path(input, output)) {
 		fputs("xlt88: input and output must differ\n", stderr);

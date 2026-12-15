@@ -1,6 +1,6 @@
 PROG =	xlt88
 OBJS = comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
-	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o
+	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o compact.o
 PYTHON = python3
 
 all: ${PROG}
@@ -52,6 +52,7 @@ test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog te
 	${PYTHON} tests/readers.py
 	${PYTHON} tests/mac.py
 	${PYTHON} tests/rmac.py
+	${PYTHON} tests/compact.py
 	${PYTHON} tests/preproc.py
 	${PYTHON} tests/macros.py
 	${PYTHON} tests/repeat.py
@@ -140,8 +141,12 @@ dialect.o: expr.h
 
 osrecog.o: symbols.h
 
-trans.o regions.o: regions.h
-regions.o: symbols.h dialect.h
+trans.o regions.o compact.o: regions.h
+regions.o compact.o: symbols.h dialect.h expr.h
+compact.o: flow.h
+regions.o compact.o: target.h emitter.h
+comread.o storage.o: dialect.h
+rmac.o: symbols.h expr.h
 
 vtlbench: ${PROG}
 	${PYTHON} tests/vtlbench.py

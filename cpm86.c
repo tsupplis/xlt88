@@ -247,6 +247,9 @@ stack_segment(const emitter_t *out)
 const backend_t cpm86_backend = {
 	.name = "cpm86",
 	.memory_limit = 6,
+	/* GENCMD 1.1N can truncate a group near its workspace limit while
+	 * reporting success. Use the last full paragraph verified in both groups. */
+	.compact_limit = 63056,
 	.bdos = bdos,
 	.exit_program = exit_program,
 	.stack_segment = stack_segment,

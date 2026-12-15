@@ -2,6 +2,51 @@
 #include <string.h>
 #include "symbols.h"
 
+/* Relocation algebra follows RMAC: only adding an absolute displacement or
+ * subtracting matching relocation types is legal. This pass checks types,
+ * while the shared layout pass later evaluates the concrete placed values. */
+int
+relocation_symbol(const source_program_t *source, const unsigned char *sections,
+    const char *name, unsigned depth)
+{
+	for (size_t i = 0; i < source->count; ++i) {
+		const statement_t *stmt = &source->records[i].statement;
+		if (!symbol_equal(stmt->label, name)) continue;
+		if (strcmp(stmt->opcode, "equ")) return sections[i];
+		const char *error;
+		expr_t *tree = expr_parse(stmt->first, NULL, NULL, 0, &error);
+		const expr_t *value = tree;
+		/* The shared MAC preprocessor wraps EQU/SET in a word-size mask. */
+		if (tree && tree->kind == expr_binary && tree->op == expr_and &&
+		    tree->right->kind == expr_integer && tree->right->integer == 65535)
+			value = tree->left;
+		int type = relocation_type(source, sections, value, i, depth + 1);
+		expr_destroy(tree);
+		return type;
+	}
+	return -1;
+}
+
+int
+relocation_type(const source_program_t *source, const unsigned char *sections,
+    const expr_t *tree, size_t record, unsigned depth)
+{
+	int left, right;
+	if (!tree || depth > 64) return -1;
+	if (tree->kind == expr_integer || tree->kind == expr_string) return 0;
+	if (tree->kind == expr_location) return sections[record];
+	if (tree->kind == expr_symbol) return relocation_symbol(source, sections, tree->text, depth + 1);
+	left = relocation_type(source, sections, tree->left, record, depth + 1);
+	if (left < 0) return -1;
+	if (tree->kind == expr_unary) return left == 0 ? 0 : -1;
+	right = relocation_type(source, sections, tree->right, record, depth + 1);
+	if (right < 0) return -1;
+	if (tree->kind == expr_list) return left || right ? 1 : 0;
+	if (tree->op == expr_plus) return left && right ? -1 : left + right;
+	if (tree->op == expr_minus) return !right ? left : left == right ? 0 : -1;
+	return !left && !right ? 0 : -1;
+}
+
 static const char *
 resolve(void *context, const char *name, int *equ, size_t *id)
 {

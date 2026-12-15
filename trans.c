@@ -2174,7 +2174,7 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		++ctx->errors;
 		goto cleanup;
 	}
-	if (!regions_build(program, symbols, &regions, diagnostics)) {
+	if (!(target->compact ? compact_regions : regions_build)(program, symbols, &regions, diagnostics)) {
 		++ctx->errors;
 		goto cleanup;
 	}
@@ -2194,7 +2194,12 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 		}
 		ctx->service = backend->prepare(ctx->out, used);
 	}
-	for (size_t position = 0; position < regions.count; ++position) {
+	for (size_t position = 0; position <= regions.count; ++position) {
+		if (target->compact && position == regions.code_count) {
+			if (ctx->inverted_ac) repair_ac(ctx, 1);
+			emit(ctx->out, output_data_segment, NULL, no_operand, no_operand);
+		}
+		if (position == regions.count) break;
 		i = regions.order[position];
 		const source_record_t *record = &program->records[i];
 		ctx->source_line = record->line;
@@ -2251,6 +2256,10 @@ int
 lower_named(const source_program_t *source, const symbol_table_t *symbols, const backend_t *backend,
     target_program_t *target, FILE *diagnostics)
 {
+	if (target->compact && !backend->compact_limit) {
+		fputs("xlt88: target does not support compact layout\n", diagnostics);
+		return 1;
+	}
 	int result = translate_program(source, symbols, backend, target, diagnostics);
 	if (!result && !target->failed && !target_shrink(target)) {
 		target->failed = 1;
@@ -2264,6 +2273,8 @@ lower_named(const source_program_t *source, const symbol_table_t *symbols, const
 		else fprintf(diagnostics, "xlt88: %s\n", message);
 		return 1;
 	}
+	if (!result && target->compact &&
+	    !compact_fits(source, symbols, target, backend->compact_limit, diagnostics)) return 1;
 	return result;
 }
 
