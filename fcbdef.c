@@ -146,8 +146,9 @@ fcb_default_plan(const source_program_t *source, const symbol_table_t *symbols,
 			set_pair(bytes, 2, -1);
 		} else if (!strcmp(op, "pop") && reg >= 0) {
 			set_pair(bytes, reg, -1);
-		} else if (*op == 'j' || *op == 'c' || *op == 'r') {
-			/* No interprocedural or join proof is asserted by this pass. */
+		} else if (flow_transfer(stmt) || *op == 'r') {
+			/* CMP, CPI, CMA and CMC preserve pairs. Stay conservative
+			 * for returns and unmodelled Z80 register operations. */
 			forget(bytes);
 		}
 	}

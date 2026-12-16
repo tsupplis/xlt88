@@ -60,6 +60,9 @@ with tempfile.TemporaryDirectory() as directory:
         z80_access(f'ld (handle-1),{pair}', private=True)
         z80_access(f'ld {pair},(handle-1)', private=True)
     for op in ('rld', 'rrd'):
+        for middle in ('cp 0', 'cp b', 'cpl', 'ccf'):
+            z80_access(f'ld hl,67h\ninc hl\n{middle}\n{op}')
+            z80_access(f'ld hl,67h\ninc hl\n{middle}\ndec hl\n{op}', safe=True)
         z80_access(f'ld hl,67h\ninc hl\n{op}')
         z80_access(f'ld hl,67h\ninc hl\nld bc,(wordbuf)\n{op}')
         z80_access(f'ld hl,66h\n{op}', safe=True)

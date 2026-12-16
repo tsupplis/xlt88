@@ -71,6 +71,16 @@ with tempfile.TemporaryDirectory() as directory:
                  page[:-1]+b'\x21\x50\x01\xc9', page+b'\x01', page[:8]+b'\xc9')):
         assert 'gap ' not in page_map(f'neg{i}', code), code
     assert 'gap ' not in page_map('nonzero', page, bytes(9)+b'X')
+    # CALL stores its return address below SP. With 115 DADs the expanded
+    # NASM code would place RET at 01feh, in the first stack word.
+    stack_code = bytes.fromhex('310002cd0901c30000') + b'\x09'*115 + page
+    assert 'unknown 018b 020a' in page_map('stackgap', stack_code)
+    for i, prefix in enumerate(('310002c5', '310102f5', '310002c40500',
+                               '210002f9d5', '310202c5d5', '3102023be5',
+                               '310202cd0901c30b01c5c9')):
+        assert 'gap ' not in page_map(f'stk{i}', bytes.fromhex(prefix)+page), prefix
+    for i, prefix in enumerate(('310202c5c1', '310002310802c5', '310202c5c1d5')):
+        assert 'gap ' in page_map(f'top{i}', bytes.fromhex(prefix)+page), prefix
     # Split literals and adjusted pointers can address the apparent gap.
     for i, prefix in enumerate(('26012e1477', '2100022b77', '26012e507e',
                                '06010e5002', '16011e501a', '26012e50e5d112',
@@ -479,6 +489,9 @@ with tempfile.TemporaryDirectory() as directory:
     old = bytes.fromhex('26012e1477') + page
     old_map = 'code 0100 0114\ngap 0114 0200\ndata 0200 020a\n'
     for emit in ('--emit=asm80', '--emit=nasm'):
+        stack_map = 'code 0100 018b\ngap 018b 0200\ndata 0200 020a\nptr 0100\n'
+        result = run(stack_code.ljust(266, b'\0'), stack_map, emit, ok=False)
+        assert b'mapped gap' in result.stderr, result.stderr
         result = run(old.ljust(266, b'\0'), old_map, emit, ok=False)
         assert b'computed address' in result.stderr, result.stderr
     # The emitted origin guard must reject expansion at assembly time.

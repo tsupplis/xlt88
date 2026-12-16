@@ -104,19 +104,41 @@ bdos_pointer(int fn)
 static int
 gap_path(const unsigned char *bytes, const unsigned char *kind,
     const unsigned char *width, unsigned end, unsigned pc, com_hint_t state,
-    unsigned *budget)
+    int sp, unsigned *budget)
 {
 	while (*budget && pc >= 0x100 && pc < end && kind[pc] == 1 && width[pc]) {
 		unsigned op = bytes[pc], reg = (op >> 3) & 7;
+		int call = op == 0xcd || (op & 0xc7) == 0xc4;
 		int address = -1;
 		--*budget;
 		if (op == 0x76) break;
+		/* The saved-register history is not a physical stack pointer.
+		 * A call lowers SP only on the path into the callee. */
+		if (op == 0x31) sp = bytes[pc+1] | (bytes[pc+2] << 8);
+		else if (op == 0xf9) sp = pair_value(&state, 2);
+		else if (sp >= 0 && (op == 0x33 || op == 0x3b))
+			sp = (sp + (op == 0x33 ? 1 : -1)) & 65535;
+		int taken_sp = sp;
+		if (sp >= 0) {
+			int push = (op & 0xcf) == 0xc5, pop = (op & 0xcf) == 0xc1;
+			int store = push || call || (op & 0xc7) == 0xc7;
+			int ret = op == 0xc9 || (op & 0xc7) == 0xc0;
+			if (store || pop || ret || op == 0xe3) {
+				if (store) taken_sp = (sp - 2) & 65535;
+				for (unsigned i = 0; i < 2; ++i) {
+					unsigned at = (taken_sp + i) & 65535;
+					if (at >= 0x100 && at < end && kind[at] == 5) return (int)pc;
+				}
+				if (push) sp = taken_sp;
+				if (pop) sp = (sp + 2) & 65535;
+			}
+		}
 		if ((op >= 0x40 && op < 0xc0 && ((op & 7) == 6 || (op < 0x80 && reg == 6))) ||
 		    op == 0x34 || op == 0x35 || op == 0x36 || op == 0xf9 || op == 0xe9)
 			address = pair_value(&state, 2);
 		else if (op == 2 || op == 0x0a || op == 0x12 || op == 0x1a)
 			address = pair_value(&state, op >> 4);
-		if (op == 0xc3 || op == 0xcd || (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4))) {
+		if (op == 0xc3 || call || (op & 0xc7) == 0xc2) {
 			unsigned dest = bytes[pc+1] | (bytes[pc+2] << 8);
 			if (dest == 5) {
 				if (bdos_pointer(state.reg[1])) address = pair_value(&state, 1);
@@ -125,10 +147,10 @@ gap_path(const unsigned char *bytes, const unsigned char *kind,
 				continue;
 			} else {
 				com_hint_t taken = state;
-				if (op == 0xcd || (op & 7) == 4) taken.depth = 0;
+				if (call) taken.depth = 0;
 				/* A taken loop must leave budget for its exit. */
 				unsigned share = *budget / 2, left = share;
-				int use = gap_path(bytes, kind, width, end, dest, taken, &left);
+				int use = gap_path(bytes, kind, width, end, dest, taken, taken_sp, &left);
 				*budget -= share - left;
 				if (use >= 0) return use;
 			}
@@ -151,7 +173,7 @@ com_gap_use(const unsigned char *bytes, const unsigned char *kind,
 		    ((op & 7) != 6 && (op & 15) != 1)) continue;
 		com_hint_t state;
 		com_hint_init(&state);
-		int use = gap_path(bytes, kind, width, end, pc, state, &budget);
+		int use = gap_path(bytes, kind, width, end, pc, state, -1, &budget);
 		if (use >= 0) return use;
 	}
 	return -1;

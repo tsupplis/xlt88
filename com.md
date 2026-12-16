@@ -79,7 +79,9 @@ forms L and a literal page sets H. The zero-filled tail must follow RET,
 a direct store must reach its final byte and the proposed padding must
 have no known references. Discovery and supplied maps check literal-derived
 addresses through register copies, pair arithmetic, saved pairs, branches
-and calls. Each search starts at a literal load and examines up to 64
+and calls. When SP is known, both bytes of each stack access are checked,
+including the return address pushed by a call. Each search starts at a
+literal load and examines up to 64
 instructions across paths. A detected access leaves the draft range
 unknown or rejects a supplied gap. Review longer paths, computed addresses
 and buffer extents manually. Mark live storage as data.
