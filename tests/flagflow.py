@@ -274,6 +274,42 @@ with tempfile.TemporaryDirectory() as directory:
         build('words', ' org 100h\n' + body + '\n end\n', 'nasm')
         return (work/'words.asm').read_text().lower()
 
+    for pair, reg in [('sp','sp'), ('b','cx'), ('d','dx')]:
+        code = emitted(f' lxi h,0\n dad {pair}\n ret')
+        assert f'mov bx, {reg}' in code and 'clc' in code and 'lahf' not in code, code
+    for body in (' lxi h,1\n dad sp', ' lxi h,0\ninner: dad sp', ' lxi h,0\n dad h'):
+        assert 'add bx,' in emitted(body+'\n ret')
+    for pair, reg in [('h','bx'), ('d','dx'), ('b','cx')]:
+        clear = f' xor {reg}, {reg}'
+        assert clear.strip() in emitted(f' lxi {pair},0\n xra a\n ret')
+        assert clear.strip() not in emitted(f' lxi {pair},0\n push psw\n ret')
+    copy_flags = ''' org 100h
+ lxi d,0abcdh
+ lxi h,55d7h
+ push h
+ pop psw
+ lxi h,0
+ dad d
+ push psw
+ pop b
+ mov a,c
+ cpi 0d6h
+ jnz fail
+ mov a,b
+ cpi 55h
+ jnz fail
+ mov a,h
+ cpi 0abh
+ jnz fail
+ mov a,l
+ cpi 0cdh
+ jnz fail
+ mvi e,89
+ mvi c,2
+ call 5
+fail: jmp 0
+ end
+'''
     pair = ' mov a,l\n sub e\n mov l,a\n mov a,h\n sbb d\n mov h,a\n'
     assert 'sub bx, dx' in emitted(pair + ' cpi 1\n ret')
     assert 'add bx, dx' in emitted(pair.replace('sub', 'add').replace('sbb', 'adc') + ' cpi 1\n ret')
@@ -361,6 +397,44 @@ capture: push psw
     assert code.count('xor ah, 10h') == 2, code
     for boundary in ('nop', 'ret\nalias:', 'ret\n org 300h'):
         assert 'l@acall' not in emitted(ac_calls.replace('failed: jmp 0', 'failed: ' + boundary))
+    ac_branches = ''' mvi a,10h
+ call probe
+ mov a,c
+ cpi 56h
+ jnz fail
+ mvi a,0
+ call probe
+ mov a,c
+ cpi 87h
+ jnz fail
+ mvi a,2
+ call probe
+ mov a,c
+ cpi 2
+ jnz fail
+ mvi c,2
+ mvi e,89
+ call 5
+fail: jmp 0
+probe: cpi 10h
+ jz capture
+ cpi 1
+ jc capture
+ adi 0
+ jmp capture
+capture: push psw
+ pop b
+ ret'''
+    code = emitted('probe:' + ac_branches.split('probe:')[1])
+    assert code.count('xor ah, 10h') == 1 and 'jmp $capture' in code, code
+    mixed = ' cpi 1\n jz capture\n cpi 2\n call capture\n ret\ncapture: push psw\n pop b\n ret'
+    assert emitted(mixed).count('xor ah, 10h') == 1
+    # A skipped branch with a live AC cannot defer the correction to capture.
+    live_skip = mixed.replace(' cpi 2', ' push psw\n pop d\n cpi 2')
+    code = emitted(live_skip)
+    assert code.count('xor ah, 10h') == 2 and 'jz $capture' in code, code
+    for boundary in ('nop', 'ret\nalias:', 'ret\n org 300h'):
+        assert 'l@acall' not in emitted(mixed.replace(' ret\ncapture:', ' '+boundary+'\ncapture:'))
     code = emitted(' inx h\n mov c,l\n dcx d\n ret')
     assert code.count('lahf') == code.count('sahf') == 1 and 'mov cl, bl' in code
     for action in ('push', 'pop'):
@@ -644,7 +718,11 @@ join: mov b,d
     for target in ('msdos', 'cpm86'):
         _, build, execute = runner(work, target)
         for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+            build('copyzero', copy_flags, flavor)
+            assert execute('copyzero', timeout=4).strip() == b'Y', (target, flavor)
             build('acentry', ' org 100h\n' + ac_calls + '\n end\n', flavor)
+            build('acbranch', ' org 100h\n' + ac_branches + '\n end\n', flavor)
+            assert execute('acbranch', timeout=4).strip() == b'Y', (target, flavor)
             assert execute('acentry', timeout=4).strip() == b'Y', (target, flavor)
             build('zerogap', zero_gap, flavor)
             output = execute('zerogap', timeout=4).strip()

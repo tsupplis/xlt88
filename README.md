@@ -19,7 +19,7 @@ a CP/M-80 emulator. Generated or self-modifying instructions require a manual po
 | [PC DOS](api.md) | 28/39 BDOS functions, including console, CP/M 2.2 version response, directory search, sequential and random file access | Checks file control blocks (FCBs). CP/M disk geometry, allocation and user areas need a port. |
 | [Memory layout](design.md#compact-memory-model) | Flat code and data, or separate code and data inferred from source or specified by RMAC sections | Compact requires CP/M-86, ASM86 and text input. Each group can occupy up to 63,056 bytes. |
 | Output | NASM, ASM86, MASM 3 and RASM-86 for either OS. Normalized ASM80 for source review and reuse. | ASM80 cannot represent Z80-only instructions. Legacy assembly uses CRLF and Ctrl-Z. |
-| [Optimization](design.md) | Track live registers and flags across calls, combine byte operations, shorten branches, share returns and service code | Listings and reports explain individual decisions. Shorter code can add a taken branch. |
+| [Optimization](design.md) | Track live registers and flags across calls, combine byte operations, shorten branches, share flag corrections, returns and service code | Listings and reports explain individual decisions. Shorter code can add a taken branch. |
 | [Symbol editing](labels.md) | Export and reuse preferred label and EQU names in JSON | Edit only `preferred_name`. The source must stay unchanged. |
 
 ## Examples
@@ -32,7 +32,7 @@ toolchain accepted the output. **Ran** refers to the scenarios linked below.
 | First program | [hello.asm](examples/hello.asm) / asm80 | Walk a string through HL, save HL across BDOS 2, print one character at a time | [Ran 8/8](tests/corpus.py). [COM recovery](com.md#com-regression-examples) needs no map edits. |
 | Zilog syntax | [sum.z80](examples/sum.z80) / z80 | Sum three bytes with JR NZ, store and reload A, conditionally call BDOS 9 | [Ran 8/8 and compact](tests/z80.py), prints `Z80 OK`. [Indexed and alternate registers](tests/z80ext.py) and [block operations and ports](tests/z80blk.py) have separate fixtures. |
 | CPU correctness | [tst8080.asm](examples/tst8080.asm) / asm80 | Arithmetic, flags, stack and conditional control flow | [Ran 8/8](tests/corpus.py), prints `CPU IS OPERATIONAL`. |
-| Interpreter and relocation | [vtl2.asm](examples/vtl2.asm) / asm80 | Fixed ORG, console, stored programs and multi-record scripts | [Source and reviewed COM ran 8/8](tests/vtlbench.py), plus compact source. COM needs one map edit. |
+| Interpreter and relocation | [vtl2.asm](examples/vtl2.asm) / asm80 | Fixed ORG, console, stored programs and multi-record scripts | [Source and reviewed COM ran 8/8](tests/vtlbench.py), plus compact source. The generated map needs no edits. |
 | Directory and file operations | [wash15.asm](examples/wash15.asm) / m80 | Search, display, copy and replace files using CP/M FCBs | [CP/M-86](tests/wash.py) flat and compact. [DOS](tests/washfile.py) requires `--dos-sequential` for the tested scenarios. |
 | Macros and disk structures | [disk7.mac](examples/disk7.mac) / mac | Expand MAC, infer five ES reads, browse, report free space and copy across drives | [CP/M-86](tests/diskref.py) flat and compact. DOS still needs disk and user services. |
 | Threaded execution | [forth.asm](examples/forth.asm) / m80 | FIG-Forth dictionary, definitions and arithmetic | Assembled 8/8 unchanged. [Console port](tests/forth.py) runs definitions and BYE. Disk and printer need work. |
@@ -122,10 +122,10 @@ flat CP/M-86 model. Smaller counts do not establish speed or correctness.
 
 | Program | XLT86 | xlt88 | Difference | Comparison conditions |
 | --- | ---: | ---: | ---: | --- |
-| VTL-2 | 1,626 | 1,624 | -2 | Both loaded spans are 1,936 bytes after ORG padding. |
-| WASH15 | 1,672 | 1,766 | +94 | XLT86 needs stack, interrupt and label-access edits. |
-| DISK7 | 3,440 | 3,677 | +237 | XLT86 needs stack setup and five ES edits. |
-| TST8080 | 1,832 | 2,116 | +284 | XLT86 needs a stack-segment fix to pass. |
+| VTL-2 | 1,626 | 1,620 | -6 | Both loaded spans are 1,936 bytes after ORG padding. |
+| WASH15 | 1,672 | 1,765 | +93 | XLT86 needs stack, interrupt and label-access edits. |
+| DISK7 | 3,440 | 3,654 | +214 | XLT86 needs stack setup and five ES edits. |
+| TST8080 | 1,832 | 2,109 | +277 | XLT86 needs a stack-segment fix to pass. |
 
 ## Tests
 

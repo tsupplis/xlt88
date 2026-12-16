@@ -468,6 +468,54 @@ data_range(com_image_t *image, unsigned first, unsigned end, int message)
 	return end-first;
 }
 
+/* Recognize a zero-filled final variable page after a terminating RET.
+ * ANI mask / ADD A / ADI 0 / MOV L,A / MVI H,page constructs an even
+ * offset without propagating carry. Require an independent write at the
+ * end of storage and reject competing uses of the proposed padding. */
+static unsigned
+variable_page(com_image_t *image)
+{
+	unsigned page = (image->end - 1) & ~255u, first = image->end;
+	int indexed = 0, written = 0;
+	while (first > com_origin && !image->kind[first-1]) {
+		if (image->bytes[first-1] || image->note[first-1]) return 0;
+		--first;
+	}
+	if (first <= com_origin || first >= page || image->width[first-1] != 1 ||
+	    image->kind[first-1] != 1 || image->bytes[first-1] != 0xc9) return 0;
+	for (unsigned at = first; at < page; ++at)
+		if (image->label[at]) return 0;
+	for (unsigned pc = com_origin; pc < first; ++pc) {
+		if (image->kind[pc] != 1 || !image->width[pc]) continue;
+		const unsigned char *p = image->bytes + pc;
+		if (image->width[pc] == 3) {
+			unsigned addr = p[1] | (p[2] << 8);
+			/* Include unclassified LXI literals and high-byte overlaps. */
+			int word = *p == 0x22 || *p == 0x2a;
+			if (addr < page && addr + word >= first) return 0;
+			if ((*p == 0x32 || *p == 0x22) && addr + word + 1 == image->end)
+				written = 1;
+		}
+		if (pc + 8 <= first && *p == 0xe6 && p[1] && 2u*p[1]+2 <= image->end-page &&
+		    p[2] == 0x87 && p[3] == 0xc6 && !p[4] && p[5] == 0x6f &&
+		    p[6] == 0x26 && p[7] == page/256 && image->width[pc+2] == 1 &&
+		    image->width[pc+3] == 2 && image->width[pc+5] == 1 && image->width[pc+6] == 2)
+			indexed = 1;
+	}
+	if (!indexed || !written) return 0;
+	memset(image->kind + first, 5, page-first);
+	int use = com_gap_use(image->bytes, image->kind, image->width, image->end);
+	if (use >= 0) {
+		memset(image->kind + first, 0, page-first);
+		if (!image->note[use]) image->note[use] = "computed address reaches zero-filled storage; review layout";
+		return 0;
+	}
+	memset(image->kind + page, 2, image->end-page);
+	memset(image->width + first, 1, image->end-first);
+	image->note[page] = "candidate indexed variable page; verify preceding zero padding and computed addresses";
+	return page-first;
+}
+
 /* A bounded work list follows direct transfers and literal/initial-pointer
  * candidates. Bytes not reached remain unknown: they may contain indirect
  * entries or tables. Call continuations and inferred data need review too;
@@ -641,6 +689,8 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 			data += data_range(image, address, 0, 1);
 		}
 	}
+	unsigned padding = variable_page(image);
+	if (padding) data += image->end - ((image->end - 1) & ~255u);
 	port_hazards(image);
 	fputs("# Draft discovery, not a verified layout. Addresses are hexadecimal.\n"
 	    "# Review code, replace unknown ranges with code/data/word, add ptr at pointer LXI sites.\n"
@@ -648,7 +698,8 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 	for (unsigned pc = com_origin; pc < image->end;) {
 		unsigned end = pc + 1;
 		while (end < image->end && image->kind[end] == image->kind[pc]) ++end;
-		fprintf(map, "%s %04x %04x\n", image->kind[pc] == 1 ? "code" : image->kind[pc] == 2 ? "data" : image->kind[pc] == 3 ? "word" : "unknown", pc, end);
+		static const char *const names[] = {"unknown", "code", "data", "word", "unknown", "gap"};
+		fprintf(map, "%s %04x %04x\n", names[image->kind[pc]], pc, end);
 		pc = end;
 	}
 	for (unsigned pc = com_origin; pc < image->end; ++pc) {
@@ -661,8 +712,8 @@ discover(com_image_t *image, FILE *map, FILE *diagnostics)
 			image->kind[pc] = 4;
 		}
 	}
-	fprintf(diagnostics, "xlt88: COM analysis: %u candidate code bytes, %u candidate data bytes, %u unknown bytes; review required\n",
-	    code, data, image->end - com_origin - code - data);
+	fprintf(diagnostics, "xlt88: COM analysis: %u candidate code bytes, %u candidate data bytes, %u padding bytes, %u unknown bytes; review required\n",
+	    code, data, padding, image->end - com_origin - code - data - padding);
 	return !ferror(map);
 }
 
@@ -721,6 +772,14 @@ read_image(FILE *binary, FILE *map, FILE *draft, source_program_t *source, FILE 
 		pc += width;
 	}
 	if (!draft && image->kind[com_origin] != 1) { pc = com_origin; goto invalid; }
+	if (!draft && memchr(image->kind, 5, image->end)) {
+		int use = com_gap_use(image->bytes, image->kind, image->width, image->end);
+		if (use >= 0) {
+			fprintf(diagnostics, "xlt88: COM %04x: computed address reaches a mapped gap; review storage\n",
+			    (unsigned)use);
+			goto done;
+		}
+	}
 	port_hazards(image);
 	image->label[com_origin] = 1;
 	/* Label referenced code boundaries only. Inventing a label at every

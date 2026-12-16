@@ -15,7 +15,7 @@ CLOSED applies to the documented contract; reopen for defects or agreed scope.
 | Labels / EQU naming state | CLOSED for unchanged source; labels.md |
 | CP/M-86 native BDOS lowerings | CLOSED, 39/39 entries; api.md lists runtime/port exceptions |
 | DOS BDOS mapping | PARTIAL, 28/39 including version, names and first-extent counts. Broader FCB semantics remain |
-| COM input | PARTIAL. [HELLO, TST8080 and VTL-2](com.md#com-regression-examples) reassemble byte for byte. HELLO needs no map edits. VTL-2 needs one layout edit. Native output still requires map review. |
+| COM input | PARTIAL. [HELLO, TST8080 and VTL-2](com.md#com-regression-examples) reassemble byte for byte. HELLO and VTL-2 need no map edits. Native output still requires map review. |
 | State rebinding / assembler-map import | DEFERRED |
 | REL linking / CMD allocation policy | DEFERRED |
 
@@ -85,10 +85,10 @@ passed the tested transcript and file comparisons.
 | Redundant register transfers | Dead copies, equal registers at joins and through proved calls, direct byte loads and stores when A is dead. |
 | Optimization diagnostics | Native `--opt-report` lists decisions with reasons and estimated byte savings. Reported and ordinary output match across all eight test builds. |
 | [Translation controls](README.md#translation-controls-and-listings) | Block traces, source and assembly listings, jump shortening and return-flag policies. Scoped directives are opt-in. Tests cover all four readers for text input and all eight native builds. |
-| Deferred auxiliary carry | Eligible loop exits and returns defer correction. DAA can test inverted AF directly. Forward calls can share a correction before the ordinary entry. TST8080 drops from 2566 to 2116 instruction bytes on CP/M-86 ASM86. |
+| Deferred auxiliary carry | Eligible loop exits and returns defer correction. DAA can test inverted AF directly. Forward calls and branches can share a correction before the ordinary entry. TST8080 drops from 2566 to 2109 instruction bytes on CP/M-86 ASM86. |
 | PSW transfers | Direct copies from AH, carry-only restores and shared full PSW returns preserve stack order. Mixed restore requirements and differing pop orders tested on all eight builds. |
-| Word sequences | Direct DE loads and operations between exchanges preserve live registers and flags. DAD merges carry before restoring the flag byte. |
-| Application measurements | VTL-2 1624 bytes, WASH15 1766, DISK7 3677. Reductions of 119, 185 and 279 instruction bytes from the measured starting build. |
+| Word sequences | Direct DE loads and operations between exchanges preserve live registers and flags. Adding a pair to zero becomes a copy with carry cleared if live. Zero loads use XOR when flags are dead. |
+| Application measurements | VTL-2 1620 bytes, WASH15 1765, DISK7 3654. Reductions of 123, 186 and 302 instruction bytes from the measured starting build. |
 | Register, memory and PSW checks | Both translators pass the 32-state nested-call and overlapping-store test. On 96 operand probes both match every result byte. xlt88 matches 96 PSWs and XLT86 matches 51. |
 | Stack and interrupt checks | Twelve SS/SP/IF cases passed. The manual XLT86 ports enable interrupts at startup. xlt88 keeps WASH disabled and preserves the incoming DISK7 state. |
 

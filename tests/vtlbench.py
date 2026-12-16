@@ -28,16 +28,14 @@ with tempfile.TemporaryDirectory() as directory:
     command([str(exe), '--dialect=com', '--emit=asm80', 'input.com', 'recover.asm'], codes=(2,))
     command([os.environ.get('ASM80', 'cpm_asm80'), 'recover'])
     assert hex_image(work/'recover.hex') == binary
-    # Review only classification and the page-aligned layout from the source.
-    # Pointer sites must come from the analyzer, not this benchmark.
+    # Verify the draft against the source, then use it without editing.
     mapping = work/'recover.map'
     layout = mapping.read_text()
-    assert re.findall(r'^data .*$', layout, re.M) == ['data 0406 0411', 'data 04b5 04cf']
-    assert re.findall(r'^unknown .*$', layout, re.M) == ['unknown 05e8 0885']
-    layout = layout.replace('unknown 05e8 0885', 'gap 05e8 0800\ndata 0800 0885')
-    mapping.write_text(layout)
+    assert re.findall(r'^data .*$', layout, re.M) == ['data 0406 0411', 'data 04b5 04cf', 'data 0800 0885']
+    assert re.findall(r'^gap .*$', layout, re.M) == ['gap 05e8 0800']
+    assert not re.search(r'^unknown ', layout, re.M)
     report += ['COM input is assembled from unchanged source and round-trips byte-for-byte.',
-               'Discovery locates the decimal table and both messages. Only the 0800h padding/storage boundary needs a map edit.', '']
+               'Discovery locates the decimal table, both messages and the 0800h variable page. The reviewed map needs no edits.', '']
     (work/'baseline.a86').write_bytes(reference.read_bytes())
     log = command([assembler,'baseline.a86'])
     assert b'NUMBER OF ERRORS:   0' in log and b'ERROR NO:' not in log, log

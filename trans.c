@@ -60,7 +60,7 @@ typedef struct translation {
 	int noncarry_dead;
 	int inverted_ac; /* Native AF is the complement of source AC. */
 	unsigned long ac_return; /* Shared repair and RET in this origin. */
-	unsigned char *ac_entries; /* Forward calls entering before a shared AC repair. */
+	unsigned char *ac_entries; /* Forward transfers entering before a shared AC repair. */
 	size_t last_origin;
 	unsigned long service_return;
 	unsigned char return_selector;
@@ -177,9 +177,13 @@ nop(translation_t *ctx)
 static void
 load_hl(translation_t *ctx, operand_t src);
 
+static int zero_pair(translation_t *ctx);
+
 static void
 lxi(translation_t *ctx)
 {
+	if (!ctx->z80 && !ctx->exchange_end && symbol_number(ctx->statement.second) == 0 &&
+	    !equal_name(ctx->statement.first, "sp") && zero_pair(ctx)) return;
 	if (equal_name(ctx->statement.first, "h")) {
 		load_hl(ctx, expr(ctx, ctx->statement.second));
 		return;
@@ -256,6 +260,36 @@ static int
 byte_op(const statement_t *s, const char *op, const char *first, const char *second)
 {
 	return !strcmp(s->opcode, op) && equal_name(s->first, first) && equal_name(s->second, second);
+}
+
+/* Adding a word to zero copies it, clears carry and preserves SZAP.
+ * The second instruction must have no independent entry. */
+static int
+zero_pair(translation_t *ctx)
+{
+	const statement_t *s[2];
+	size_t line[2];
+	if (equal_name(ctx->statement.first, "h") && window(ctx, s, line, 2) == 2) {
+		if (!strcmp(s[1]->opcode, "dad") && !equal_name(s[1]->first, "h") &&
+		    line[1] + 1 != ctx->limit_step) {
+			unsigned flags = ctx->live_after[line[1]] & flag_all;
+			instruction(ctx->out, "mov", reg("bx"), register_operand(s[1]->first, 1));
+			if (flags & flag_carry) {
+				emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
+				instruction(ctx->out, "clc", no_operand, no_operand);
+			}
+			note(ctx, "zero-add", 1, 3 + ((flags & ~flag_carry) ? 6 : 0) -
+			    !!(flags & flag_carry), "zero plus a word copies it without carry");
+			ctx->consumed = line[1] - line[0];
+			return 1;
+		}
+		if (byte_op(s[1], "xchg", "", "")) return 0;
+	}
+	if (ctx->live & flag_all) return 0;
+	operand_t pair = register_operand(ctx->statement.first, 1);
+	instruction(ctx->out, "xor", pair, pair);
+	note(ctx, "zero-pair", 1, 1, "all flags are dead after the zero load");
+	return 1;
 }
 
 /* LHLD and LXI H followed by XCHG leave the loaded value in DE.
@@ -337,11 +371,17 @@ repair_ac(translation_t *ctx, int restore)
  * that arrive with inverted AC. Keep normal calls and jumps at the original
  * label. Never put the repair on a fall-through, alias or aligned entry. */
 static int
-ac_call_entry(const translation_t *ctx, size_t i, long target)
+ac_entry(const translation_t *ctx, size_t i, long target)
 {
 	if (target <= (long)i || i < ctx->last_origin || ctx->regions_sorted ||
-	    ctx->source->bindings[target].code_alignment ||
-	    (strcmp(ctx->statement.opcode, "call") && (ctx->live_after[i] & flag_auxiliary))) return 0;
+	    ctx->source->bindings[target].code_alignment) return 0;
+	/* A conditional transfer skips the repair on fall-through. For a
+	 * jump, live_after also includes the taken edge, so inspect only
+	 * the continuation. A call must account for its return as well. */
+	const char *op = ctx->statement.opcode;
+	if (*op == 'j') {
+		if (strcmp(op, "jmp") && (ctx->live_before[i+1] & flag_auxiliary)) return 0;
+	} else if (strcmp(op, "call") && (ctx->live_after[i] & flag_auxiliary)) return 0;
 	for (size_t j = (size_t)target; j > i; ) {
 		const statement_t *s = &ctx->source->records[--j].statement;
 		if (*s->opcode) return !strcmp(s->opcode, "ret") || !strcmp(s->opcode, "jmp") ||
@@ -367,16 +407,16 @@ advance_ac(translation_t *ctx, size_t i)
 		    !strcmp(op, "lda") || !strcmp(op, "sta") || !strcmp(op, "cmc") ||
 		    !strcmp(op, "stc") || !strcmp(op, "daa") || !strcmp(op, "ret") ||
 		    byte_op(s, "push", "psw", "")) return;
-		if (*op == 'c' && flow_transfer(s) && ac_call_entry(ctx, i, b->target)) {
-			int shared = ctx->ac_entries[b->target];
-			note(ctx, "share-ac-call", 1, shared ? 5 : 0, shared ?
-			    "reuse the callee's AC repair" : "place AC repair before the normal entry");
-			ctx->ac_entries[b->target] = 1;
-			return;
-		}
 		if (*op == 'j' && strcmp(op, "jmp") && b->target >= 0 &&
 		    !(ctx->live_before[b->target] & flag_auxiliary)) {
 			note(ctx, "defer-ac", 1, 0, "taken branch discards AC");
+			return;
+		}
+		if (flow_transfer(s) && ac_entry(ctx, i, b->target)) {
+			int shared = ctx->ac_entries[b->target];
+			note(ctx, *op == 'j' ? "share-ac-jump" : "share-ac-call", 1, shared ? 5 : 0,
+			    shared ? "reuse the target's AC repair" : "place AC repair before the normal entry");
+			ctx->ac_entries[b->target] = 1;
 			return;
 		}
 		if ((!strcmp(op, "rz") || !strcmp(op, "rnz") || !strcmp(op, "rc") ||
@@ -1553,6 +1593,14 @@ call(translation_t *ctx)
 static void
 jmp(translation_t *ctx)
 {
+	long target = ctx->source->bindings[ctx->source_line - 1].target;
+	if (ctx->inverted_ac && target >= 0 && ctx->ac_entries[target] &&
+	    (ctx->live_before[target] & flag_auxiliary)) {
+		instruction(ctx->out, "jmp", operand(operand_internal_label, "acall"),
+		    value(operand_immediate, target));
+		ctx->inverted_ac = 0;
+		return;
+	}
 	transfer(ctx, 1);
 }
 

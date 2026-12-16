@@ -67,9 +67,22 @@ not its semantic truth. Unknown ranges are rejected. Discovery adds `ptr` candid
 provenance reaches a memory access, stack/indirect transfer or known BDOS pointer
 argument. A bounded straight-line prefix can supply C before LXI. Selector
 copies and tail jumps to BDOS qualify. Copies, saved pairs and direct callees are followed.
-Byte arithmetic and overwrites invalidate provenance. Searches are bounded,
+A known BC or DE offset of 0..255 added to an HL pointer by DAD can
+identify the base for relocation. The adjusted address cannot establish
+an exact jump destination or string start. Byte arithmetic and overwrites
+invalidate provenance. Searches are bounded,
 and candidates still require review. In-image integers used only for arithmetic
 remain literal; the analyzer does not reinterpret every in-image number.
+
+A draft can suggest a final variable page when a masked, doubled index
+forms L and a literal page sets H. The zero-filled tail must follow RET,
+a direct store must reach its final byte and the proposed padding must
+have no known references. Discovery and supplied maps check literal-derived
+addresses through register copies, pair arithmetic, saved pairs, branches
+and calls. Each search starts at a literal load and examines up to 64
+instructions across paths. A detected access leaves the draft range
+unknown or rejects a supplied gap. Review longer paths, computed addresses
+and buffer extents manually. Mark live storage as data.
 
 Use `gap` only for unused zero padding, not live storage. Nonzero gaps and known
 references into them reject; native expansion must fit before the fixed origin (checked by the assembler).
@@ -124,11 +137,11 @@ draft maps.
 | --- | ---: | ---: | --- |
 | HELLO | 30 | 0 | The output loop identifies the full message. The unchanged map passes execution checks on both targets and all four emitters. |
 | TST8080 | 130 | 2 | Three BDOS messages recovered. The final two bytes still need review. |
-| VTL-2 | 706 | 669 | The decimal table and both messages are classified. One padding and storage range remains. |
+| VTL-2 | 706 | 0 | The draft identifies the decimal table, both messages, 536 padding bytes and 133 variable bytes. |
 
 `make vtlbench` assembles the unchanged source with real CP/M ASM80, recovers
-ASM80 from its COM and checks byte-identical reassembly. The only map edit
-splits the remaining range at the 0800h fixed variable origin. Pointer
+ASM80 from its COM and checks byte-identical reassembly. The test checks the inferred
+0800h variable origin against the source and uses the map unchanged. Pointer
 sites come from analysis, not a list embedded in the test or translator.
 COM-input and source-input native translations produce identical transcripts
 for arithmetic, stored programs, multi-record script input and return to console,

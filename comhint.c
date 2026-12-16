@@ -91,6 +91,72 @@ com_hint_step(com_hint_t *state, const unsigned char *bytes)
 	return -1;
 }
 
+static int
+bdos_pointer(int fn)
+{
+	return fn == 9 || fn == 10 || fn == 26 || (fn >= 15 && fn <= 23) ||
+	    fn == 30 || (fn >= 33 && fn <= 36) || fn == 40;
+}
+
+/* Replay from literal definitions so a previously decoded branch target
+ * is also checked with the incoming values of later paths. Inspect the
+ * address before an instruction such as MOV H,M replaces its own base. */
+static int
+gap_path(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned end, unsigned pc, com_hint_t state,
+    unsigned *budget)
+{
+	while (*budget && pc >= 0x100 && pc < end && kind[pc] == 1 && width[pc]) {
+		unsigned op = bytes[pc], reg = (op >> 3) & 7;
+		int address = -1;
+		--*budget;
+		if (op == 0x76) break;
+		if ((op >= 0x40 && op < 0xc0 && ((op & 7) == 6 || (op < 0x80 && reg == 6))) ||
+		    op == 0x34 || op == 0x35 || op == 0x36 || op == 0xf9 || op == 0xe9)
+			address = pair_value(&state, 2);
+		else if (op == 2 || op == 0x0a || op == 0x12 || op == 0x1a)
+			address = pair_value(&state, op >> 4);
+		if (op == 0xc3 || op == 0xcd || (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4))) {
+			unsigned dest = bytes[pc+1] | (bytes[pc+2] << 8);
+			if (dest == 5) {
+				if (bdos_pointer(state.reg[1])) address = pair_value(&state, 1);
+			} else if (op == 0xc3) {
+				pc = dest;
+				continue;
+			} else {
+				com_hint_t taken = state;
+				if (op == 0xcd || (op & 7) == 4) taken.depth = 0;
+				/* A taken loop must leave budget for its exit. */
+				unsigned share = *budget / 2, left = share;
+				int use = gap_path(bytes, kind, width, end, dest, taken, &left);
+				*budget -= share - left;
+				if (use >= 0) return use;
+			}
+		}
+		if (address >= 0x100 && (unsigned)address < end && kind[address] == 5) return (int)pc;
+		if (op == 0xc3 || op == 0xc9 || op == 0xe9 || (op >= 0xc0 && (op & 7) == 7)) break;
+		com_hint_step(&state, bytes+pc);
+		pc += width[pc];
+	}
+	return -1;
+}
+
+int
+com_gap_use(const unsigned char *bytes, const unsigned char *kind,
+    const unsigned char *width, unsigned end)
+{
+	for (unsigned pc = 0x100; pc < end; ++pc) {
+		unsigned op = bytes[pc], budget = 64;
+		if (kind[pc] != 1 || !width[pc] || op >= 0x40 ||
+		    ((op & 7) != 6 && (op & 15) != 1)) continue;
+		com_hint_t state;
+		com_hint_init(&state);
+		int use = gap_path(bytes, kind, width, end, pc, state, &budget);
+		if (use >= 0) return use;
+	}
+	return -1;
+}
+
 typedef struct pointer_use {
 	unsigned char reg[8]; /* 1: original high byte, 2: original low byte. */
 	unsigned char stack[16][2];
@@ -130,9 +196,7 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 		    (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4))) && pointer_pair(&state, 1)) {
 			int service = state.literals.reg[1];
 			if (service == 9 && !state.adjusted) return com_message;
-			if (service == 9 || service == 10 || service == 26 ||
-			    (service >= 15 && service <= 23) || service == 30 ||
-			    (service >= 33 && service <= 36) || service == 40) return com_address;
+			if (bdos_pointer(service)) return com_address;
 		}
 		/* Preserve the spill only while no intervening store can
 		 * overlap it. An unknown indirect store may alias either byte. */
@@ -146,6 +210,15 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 			state.slot = 0;
 		if (op < 0x40 && ((op & 15) == 3 || (op & 15) == 11) && pair < 3 &&
 		    (state.reg[pair*2] || state.reg[pair*2+1])) state.adjusted = 1;
+		/* A small constant BC/DE index preserves the HL base for
+		 * relocation, without making the result an exact entry. */
+		if ((op == 0x09 || op == 0x19) && pointer_pair(&state, 2) &&
+		    (unsigned)pair_value(&state.literals, pair) <= 255) {
+			state.adjusted = 1;
+			com_hint_step(&state.literals, bytes+pc);
+			pc = next;
+			continue;
+		}
 		int call = op == 0xcd || (op >= 0xc0 && (op & 7) == 4);
 		if (!call) com_hint_step(&state.literals, bytes+pc);
 		if ((op >= 0x40 && op < 0x80 && op != 0x76 && ((op & 7) == 6 || reg == 6)) ||

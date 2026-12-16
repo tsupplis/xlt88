@@ -60,6 +60,26 @@ with tempfile.TemporaryDirectory() as directory:
         assert result.returncode == 2, result.stderr
         return listing.with_suffix('.map').read_text(), listing.read_bytes()
 
+    # A masked word index supplies L, a literal page supplies H. Direct
+    # stores independently locate storage at the end of the image.
+    page = bytes.fromhex('e60387c6006f2602320802320902c9')
+    def page_map(name, code, tail=bytes(10)):
+        return discover(name, code.ljust(256, b'\0') + tail)[0]
+    assert 'gap 010f 0200\ndata 0200 020a' in page_map('page', page)
+    for i, code in enumerate((page.replace(b'\x87', b'\x00'), page.replace(b'\x26\x02', b'\x26\x03'),
+                 page.replace(b'\x03', b'\x07'), page[:-1]+b'\x3a\x50\x01\xc9',
+                 page[:-1]+b'\x21\x50\x01\xc9', page+b'\x01', page[:8]+b'\xc9')):
+        assert 'gap ' not in page_map(f'neg{i}', code), code
+    assert 'gap ' not in page_map('nonzero', page, bytes(9)+b'X')
+    # Split literals and adjusted pointers can address the apparent gap.
+    for i, prefix in enumerate(('26012e1477', '2100022b77', '26012e507e',
+                               '06010e5002', '16011e501a', '26012e50e5d112',
+                               '21000211ffff197e', '26012e50c20a0121000277',
+                               '16011e500e09cd0500', '26012e50f9')):
+        assert 'gap ' not in page_map(f'use{i}', bytes.fromhex(prefix)+page), prefix
+    for i, prefix in enumerate(('26012e50af', '26012e5021000277', '26022e0077')):
+        assert 'gap ' in page_map(f'safe{i}', bytes.fromhex(prefix)+page), prefix
+
     # Each helper sends the address in the slot to an indirect transfer.
     # Moving that address through another register or the stack must still
     # produce a relocatable DW, including when native instructions expand.
@@ -312,6 +332,9 @@ with tempfile.TemporaryDirectory() as directory:
         ('direct', '2107017ec300002a', {0x100}),
         ('replace', '210a01210a017ec300002a', {0x103}),
         ('integer', '11080121000019c92a', set()),
+        ('indexed', '210901110100197ec9002a', {0x100}),
+        ('unread', '21090111010019c900002a', set()),
+        ('double', '210901297ec90000002a', set()),
         ('callee', '210b01cd0901c300007ec92a', {0x100}),
         ('saved', '111001d5cd0e01d11ac300000000afc92a', {0x100}),
         ('halves', '21090155621ac300002a', set()),
@@ -453,6 +476,11 @@ with tempfile.TemporaryDirectory() as directory:
     run(padding[:8]+b'\x01'+padding[9:], layout, '--emit=asm80', ok=False)
     run(bytes.fromhex('3a0801c9')+bytes(12)+b'\x7f',
         'code 100 104\ngap 104 110\ndata 110 111\n', '--emit=asm80', ok=False)
+    old = bytes.fromhex('26012e1477') + page
+    old_map = 'code 0100 0114\ngap 0114 0200\ndata 0200 020a\n'
+    for emit in ('--emit=asm80', '--emit=nasm'):
+        result = run(old.ljust(266, b'\0'), old_map, emit, ok=False)
+        assert b'computed address' in result.stderr, result.stderr
     # The emitted origin guard must reject expansion at assembly time.
     run(b'\x09'*8+b'\xc9'+bytes(7)+b'\x7f',
         'code 100 109\ngap 109 110\ndata 110 111\n', '--emit=nasm')
