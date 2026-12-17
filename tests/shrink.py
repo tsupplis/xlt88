@@ -128,6 +128,33 @@ with tempfile.TemporaryDirectory() as directory:
         report = command([str(exe), '--opt-report', 'test.80', 'test.asm']).decode()
         return (work/'test.asm').read_text(), report
 
+    (work/'exit.80').write_text(' org 100h\n mvi c,0\n jmp 5\n end\n')
+    report = command([str(exe),'--opt-report','--target=cpm86','exit.80','exit.asm'])
+    assert b'\tapplied\tduplicate-byte\t2\t' in report
+    assert (work/'exit.asm').read_text().count('mov cl,') == 1
+    repeated = ' org 100h\n'+(' mvi c,12\n call 5\n ora a\n jz fail\n'*6)+""" lxi d,good
+ mvi c,9
+ call 5
+fail: jmp 0
+good: db 'NONZERO$'
+ end
+"""
+    setup = ' lxi h,msg+1\n call print\n'*3 + """ lxi h,msg+2
+ call print
+ jmp 0
+unused: ret
+print: mov e,m
+ mvi c,2
+ call 5
+ ret
+msg: db 'XAB'
+"""
+    code, report = trace(setup)
+    assert code.count('call L@arg') == 3 and code.count('call $print') == 1, code
+    assert '\tapplied\tshare-argument\t6\t' in report
+    for changed in (setup.replace('unused: ret','unused: nop'), setup.replace('msg+1','$+1'),
+                    setup.replace('lxi h,msg+1','lhld msg'), setup.replace('unused: ret',' align 8\n ret')):
+        assert 'call L@arg' not in trace(changed)[0]
     for gap, expected in ((123,True),(124,False)):
         code, report = trace(' jmp distant\n' + ' nop\n'*gap +
                              ' jmp distant\n' + ' nop\n'*140 + 'distant: ret')
@@ -189,6 +216,13 @@ with tempfile.TemporaryDirectory() as directory:
             assert b'BRANCH OK' in execute('branch'), (target,flavor)
             build('shared',shared,flavor)
             assert b'SHARED OK' in execute('shared'), (target,flavor)
+            if target == 'cpm86':
+                build('status',repeated,flavor,options=['--opt-size'])
+                assert b'NONZERO' in execute('status')
+                if flavor == 'nasm':
+                    assert (work/'status.asm').read_text().count('or al, al') == 1
+            build('args',' org 100h\n'+setup+' end\n',flavor)
+            assert execute('args',timeout=5).strip() == b'AAAB', (target,flavor)
             returns = shared.replace(' jnz distant\n jz distant', ' call testret\n jz distant').replace(
                 'fail: jmp 0', 'fail: jmp 0\n ret\ntestret: rnz\n rz\n jmp fail')
             build('retcase',returns,flavor)

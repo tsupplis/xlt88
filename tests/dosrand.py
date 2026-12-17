@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as directory:
               'sequential continuation', continuation, flush=True)
 
     # New services must not bypass metadata checks or enable the second default FCB.
-    for function in (33, 36):
+    for function in (33, 36, 40):
         unsafe = f' org 100h\n lxi d,6ch\n mvi c,{function}\n call 5\n jmp 0\n end\n'
         (work / 'unsafe.80').write_text(unsafe)
         (work / 'keep.asm').write_text('preserve')

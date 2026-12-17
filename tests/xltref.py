@@ -216,17 +216,29 @@ def wash_returns(work, report):
         listing = (work/(name+'.lst')).read_text().splitlines()
         image = (work/(name+'.cmd')).read_bytes()[128:]
 
-        def address(label):
+        def address(label, boundary=False):
             start = next(i for i, line in enumerate(listing)
                          if line[23:].strip().lower() == prefix+label+':')
-            return next(int(m[1], 16) for line in listing[start+1:]
-                        if (m := re.match(r'^ ([0-9A-F]{4}) [0-9A-F]+ ', line)))
+            address = next(int(m[1], 16) for line in listing[start+1:]
+                           if (m := re.match(r'^ ([0-9A-F]{4}) [0-9A-F]+ ', line)))
+            if boundary and prefix:
+                # A shared immediate load belongs to the next routine.
+                # Exclude it only with the generated entry AND a complete
+                # MOV reg,imm ending exactly at the ordinary entry.
+                prior = next(i for i in range(start-1,-1,-1)
+                             if re.match(r'^ [0-9A-F]{4} [0-9A-F]+ ', listing[i]))
+                if any(re.fullmatch(r'i_arg[0-9]+:',line[23:].strip(),re.I)
+                       for line in listing[prior-3:prior]):
+                    at = int(listing[prior][1:5],16)
+                    assert 0xb0 <= image[at] <= 0xbf and at+2+(image[at]>=0xb8)==address
+                    return at
+            return address
 
         # These routines have only local relative jumps and no absolute
         # references. Copy each complete body without rewriting instructions.
         lines = ['bits 16', 'cpu 8086', 'org 100h', 'jmp start']
         for label, end in [('sdehl', 'movbyt'), ('upcase', 'chklegl'), ('chklegl', 'cmpstr')]:
-            code = image[address(label):address(end)]
+            code = image[address(label):address(end, boundary=True)]
             assert code and code[-1] == 0xc3, (name, label)
             lines.append(label+': db '+','.join(map(str, code)))
         lines += ['start:']
@@ -371,7 +383,9 @@ def fresh_compare(work, source, dialect, program, report, native_port=None):
     assert b'NUMBER OF ERRORS:   0' in log and b'ERROR NO:' not in log, log
     command([gencmd, 'fresh', '8080'])
     build('same', common, 'asm86')
-    rows = [('fresh XLT86 + explicit port' if program != 'vtl' else 'fresh XLT86', 'fresh'), ('xlt88 identical input', 'same')]
+    build('sized', common, 'asm86', options=['--opt-size'])
+    rows = [('fresh XLT86 + explicit port' if program != 'vtl' else 'fresh XLT86', 'fresh'), ('xlt88 identical input', 'same'),
+            ('xlt88 --opt-size', 'sized')]
     if native_port is not None:
         build('sameport', common, 'asm86', patch=native_port)
         rows.append(('xlt88 + explicit port', 'sameport'))
@@ -386,6 +400,10 @@ def fresh_compare(work, source, dialect, program, report, native_port=None):
         count, ops = listing_size(work/(name+'.lst'), byte_stats[name], instructions)
         audit[name] = instruction_audit(work, name, instructions, count['code'])
         assert sum(byte_stats[name].values()) == count['code']
+        if name == 'same':
+            ordinary = count['code']
+        if name == 'sized':
+            assert count['code'] < ordinary, (program, count['code'], ordinary)
         span = cmd_span(work/(name+'.cmd'))
         report.append(f'| {label} | {count["code"]} | {count["data"]} | {count["reserve"]} | {count["gap"]} | {span} |')
         stats[name] = ops

@@ -52,6 +52,8 @@ int symbols_eval(const symbol_table_t *, const char *, long, long *);
 /* Reject dependence on labels or $, including through nested equates. */
 int symbols_constant(const symbol_table_t *, const char *, long *);
 int symbols_read(symbol_table_t *, FILE *, FILE *);
+int symbols_rebind(symbol_table_t *, FILE *, FILE *);
+int symbols_map(symbol_table_t *, FILE *, FILE *);
 int symbols_write(const symbol_table_t *, FILE *);
 int symbols_validate(const symbol_table_t *, FILE *);
 /* Parse and render a normalized expression using preferred symbol names. */

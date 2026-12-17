@@ -18,17 +18,18 @@ report = ['# DISK7 reference acceptance', '',
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     # Separate sequential FCBs handle the size query, but native disk
-    # structures, user areas and a dynamic selector still require a port.
+    # structures and user areas still require a port.
     keep = work / 'dosdisk.asm'
     keep.write_text('preserve')
     result = subprocess.run([str(exe), '--dialect=mac', '--target=msdos', '--dos-sequential',
                              str(source), str(keep)], capture_output=True, text=True)
     assert result.returncode == 1 and keep.read_text() == 'preserve', result.stderr
-    assert 'needs a statically proven function' in result.stderr, result.stderr
+    assert 'needs a statically proven function' not in result.stderr, result.stderr
     assert set(re.findall(r'BDOS function (\d+) needs a native port', result.stderr)) == {
-        '27', '31', '32', '46'}, result.stderr
-    report += ['DOS with --dos-sequential passes FCB analysis. One unproven selector '
-               'and BDOS 27, 31, 32 and 46 prevent output.', '']
+        '27', '31'}, result.stderr
+    assert 'DOS supports only user 0' in result.stderr
+    report += ['DOS with --dos-sequential passes FCB analysis. Only '
+               'BDOS 27 and 31 prevent output.', '']
     files = work / 'files'
     files.mkdir()
     destination = work / 'dest'
@@ -68,9 +69,9 @@ with tempfile.TemporaryDirectory() as directory:
     build('dsplit', source.read_bytes(), 'asm86', dialect='mac', compact=True)
     env['EMU2_DEFAULT_DRIVE'] = 'A:'
     for case, keys, token in cases:
-        for name in (fresh, same, 'dsplit'):
+        for name in (fresh, same, 'sized', 'dsplit'):
             assert execute(name, '*.dat', input=keys, console=True) == baseline[case], (name, case)
-    for name in ('diskref', fresh, same, 'dsplit'):
+    for name in ('diskref', fresh, same, 'sized', 'dsplit'):
         for path in destination.iterdir():
             path.unlink()
         output = execute(name, 'alpha.dat', input=b'CB:\nX', timeout=15)

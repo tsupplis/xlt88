@@ -74,8 +74,8 @@ with tempfile.TemporaryDirectory() as directory:
             assert result.returncode == 0, (name, result.stderr)
         return out.read_bytes()
 
-    def compact(name, source, dialect='asm80'):
-        asm = translate(name, source, dialect)
+    def compact(name, source, dialect='asm80', options=()):
+        asm = translate(name, source, dialect, options)
         assert b'\tdseg' in asm.lower() and asm.endswith(b'\x1a')
         log = command([assembler, name])
         assert b'NUMBER OF ERRORS:   0' in log and b'ERROR NO:' not in log, log
@@ -112,6 +112,23 @@ where: dw pad
     pad = int.from_bytes(data[263:265], 'little')
     assert pad > 6 and code[pad:pad+128] == bytes(128), (pad, len(code))
     assert execute('csdata', timeout=5).strip() == b'INDATA'
+    scoped = """ org 100h
+;[CSEG]
+ jmp begin
+tag: db 'INCODE'
+;[DSEG]
+msg: db 'INDATA$'
+;[AUTO]
+begin: lxi d,msg
+ mvi c,9
+ call 5
+ jmp 0
+ end
+"""
+    code, data = compact('scoped',scoped,options=('--directives',))
+    assert b'INCODE' in code and b'INCODE' not in data and data[256:263] == b'INDATA$'
+    assert execute('scoped',timeout=5).strip() == b'INDATA'
+    translate('badseg',scoped.replace('[AUTO]','[DSEG]'),options=('--directives',),fail=b'transfer must target code')
     print('3A: RMAC sections, independent origins, offsets, BSS and execution passed', flush=True)
 
     code, data = compact('auto', automatic)

@@ -1,0 +1,17 @@
+# SCALC 0.1b, local 0100h build. Includes unused parser and debug routines.
+code 0100 03fd
+data 03fd 0463
+code 0463 0550
+data 0550 0564
+code 0564 06d1
+# Messages, decimal buffer and debug strings
+ptr 01c2
+ptr 01ee
+ptr 034d
+ptr 03c8
+ptr 03f1
+ptr 04f3
+ptr 0500
+ptr 050e
+ptr 051c
+ptr 052c

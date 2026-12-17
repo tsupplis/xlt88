@@ -345,7 +345,8 @@ expand_values(const macro_t *macro, char actual[32][256], unsigned long *serial,
 			strcpy(record->text, body->text);
 			record->statement = body->statement;
 		} else {
-			const char *problem = m80_statement(record->text, &record->statement, 0);
+			const char *problem = macro->parse ? macro->parse(record->text, &record->statement) :
+			    m80_statement(record->text, &record->statement, 0);
 			record->problem = body->problem ? body->problem : problem;
 		}
 	}

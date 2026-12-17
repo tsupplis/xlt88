@@ -40,6 +40,25 @@ with tempfile.TemporaryDirectory() as directory:
     _, build, execute = runner(work, 'msdos')
     for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
         for default in (False, True):
+            # Read a nonzero record into the DMA. Write it beyond EOF and
+            # verify the entire file, then overwrite without clearing data.
+            for position in (0, 1, 4, 129):
+                path = work/'gap.dat'
+                original = b'X'*128 + b'Y'*128
+                path.write_bytes(original)
+                body = call(15, 0) + ' lxi d,buffer\n mvi c,26\n call 5\n' + call(20, 0)
+                body += f' mvi a,{position}\n sta file+33\n xra a\n sta file+34\n sta file+35\n'
+                body += call(40, 0) + f' lda file+33\n cpi {position}\n jnz failed\n'
+                body += call(33, 0) + ' lda buffer\n cpi 88\n jnz failed\n' + call(16, 0)
+                build('gap', fixture(body, default), flavor)
+                assert b'FILE OK' in execute('gap','gap.dat'), (flavor, default, position)
+                start = position*128
+                expected = original[:start].ljust(start,b'\0') + b'X'*128 + original[start+128:]
+                assert path.read_bytes() == expected, (flavor, default, position, path.stat().st_size)
+            body = call(15, 0) + ' lxi h,3\n shld file+33\n mvi a,1\n sta file+35\n'
+            body += call(40, 6) + call(16, 0)
+            build('limit', fixture(body, default), flavor)
+            assert b'FILE OK' in execute('limit', 'gap.dat') and path.read_bytes() == expected
             for length in (None, 0, 1, 127, 128, 129, 129 * 128, 65536 * 128 + 1):
                 path = work / 'size.dat'
                 path.unlink(missing_ok=True)
@@ -140,7 +159,8 @@ with tempfile.TemporaryDirectory() as directory:
     # Reading across the random-field boundary or writing incompatible fields
     # must remain an atomic rejection on either storage path.
     for default in (False, True):
-        for access in (' lhld file+35\n', ' lda file+32\n', ' sta file+14\n'):
+        for access in (' lhld file+35\n', ' lda file+32\n', ' sta file+14\n',
+                       ' shld file+35\n', ' shld file+32\n', ' sta file+32\n'):
             text = fixture(call(35) + access, default)
             (work / 'bad.80').write_text(text)
             (work / 'keep.asm').write_text('preserve')
@@ -148,3 +168,49 @@ with tempfile.TemporaryDirectory() as directory:
                                      str(work / 'keep.asm')], capture_output=True)
             assert result.returncode and b'FCB' in result.stderr, result.stderr
             assert (work / 'keep.asm').read_text() == 'preserve'
+
+    for default in (True,False):
+        setup = 'file equ 5ch\n' if default else ' ld hl,5ch\n ld de,file\n call name\n'
+        program = ' org 100h\n'+setup+""" ld de,file
+ ld c,15
+ call 5
+ ld bc,1
+ ld (file+33),bc
+ ld de,0
+ ld (file+34),de
+ ld de,dma
+ ld c,26
+ call 5
+ ld de,file
+ ld c,33
+ call 5
+ or a
+ jp nz,0
+ ld a,(dma)
+ ld e,a
+ ld c,2
+ call 5
+ jp 0
+"""
+        if not default:
+            program += """name: ld b,12
+again: ld a,(hl)
+ ld (de),a
+ inc hl
+ inc de
+ dec b
+ jp nz,again
+ ret
+file: ds 36
+"""
+        program += 'dma: ds 128\n end\n'
+        (work/'pair.dat').write_bytes(b'A'*128+b'B'*128)
+        for flavor in ('nasm','asm86','masm3','drasm86'):
+            build('zpair',program,flavor,'z80')
+            assert execute('zpair','pair.dat',timeout=5).strip() == b'B'
+        for field in (32,35):
+            (work/'bad.z80').write_text(program.replace('file+33','file+'+str(field)))
+            result = subprocess.run([exe,'--dialect=z80','--target=msdos',work/'bad.z80',
+                                     work/'keep.asm'],capture_output=True,timeout=5)
+            assert result.returncode and b'FCB' in result.stderr, result.stderr
+            assert (work/'keep.asm').read_text() == 'preserve'

@@ -180,18 +180,20 @@ com_gap_use(const unsigned char *bytes, const unsigned char *kind,
 }
 
 typedef struct pointer_use {
-	unsigned char reg[8]; /* 1: original high byte, 2: original low byte. */
+	unsigned char reg[8]; /* High/low tags 1/2 for the base, 3/4 for an offset. */
 	unsigned char stack[16][2];
 	unsigned depth;
 	com_hint_t literals;
 	unsigned slot; /* One exact two-byte SHLD spill, zero if lost. */
-	int adjusted; /* Interior references do not identify the original entry. */
+	unsigned char saved[2];
 } pointer_use_t;
 
+/* Arithmetic on a copy must not downgrade the original pointer. */
 static int
-pointer_pair(const pointer_use_t *state, unsigned pair)
+pointer_kind(const unsigned char *tags, int exact)
 {
-	return pair < 3 && state->reg[pair*2] == 1 && state->reg[pair*2+1] == 2;
+	if (tags[0] == 1 && tags[1] == 2) return exact;
+	return tags[0] == 3 && tags[1] == 4 ? com_address : com_none;
 }
 
 /* Search for an address use, not a numeric resemblance to a label. Copies and
@@ -209,34 +211,42 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 		unsigned destination = width[pc] == 3 ? bytes[pc+1] | (bytes[pc+2] << 8) : 0;
 		--*budget;
 		*consumer = pc;
-		if (op == 0xe9 && pointer_pair(&state, 2))
-			return state.adjusted ? com_address : com_jump;
-		if ((op == 0xc9 || (op >= 0xc0 && (op & 7) == 0)) && state.depth &&
-		    state.stack[state.depth-1][0] == 1 && state.stack[state.depth-1][1] == 2)
-			return state.adjusted ? com_address : com_jump;
+		unsigned char *hl = state.reg+4, *other = state.reg+pair*2;
+		if (op == 0xe9) return pointer_kind(hl, com_jump);
+		if ((op == 0xc9 || (op >= 0xc0 && (op & 7) == 0)) && state.depth) {
+			int use = pointer_kind(state.stack[state.depth-1], com_jump);
+			if (use) return use;
+		}
 		if (destination == 5 && (op == 0xc3 || op == 0xcd ||
-		    (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4))) && pointer_pair(&state, 1)) {
+		    (op >= 0xc0 && ((op & 7) == 2 || (op & 7) == 4))) && pointer_kind(state.reg+2, com_address)) {
 			int service = state.literals.reg[1];
-			if (service == 9 && !state.adjusted) return com_message;
+			if (service == 9) return pointer_kind(state.reg+2, com_message);
 			if (bdos_pointer(service)) return com_address;
 		}
 		/* Preserve the spill only while no intervening store can
 		 * overlap it. An unknown indirect store may alias either byte. */
-		if (op == 0x22 && destination >= 0x100 && destination+1 < end && pointer_pair(&state, 2))
+		if (op == 0x22 && destination >= 0x100 && destination+1 < end && pointer_kind(hl, com_address)) {
 			state.slot = destination;
-		else if (state.slot && (((op == 0x32 || op == 0x22) &&
+			state.saved[0] = hl[0]; state.saved[1] = hl[1];
+		} else if (state.slot && (((op == 0x32 || op == 0x22) &&
 		    (destination == state.slot || destination == state.slot+1 ||
 		    (op == 0x22 && destination+1 == state.slot))) ||
 		    op == 2 || op == 0x12 || op == 0x34 || op == 0x35 || op == 0x36 ||
 		    (op >= 0x70 && op <= 0x77) || op == 0xcd || (op >= 0xc0 && (op & 7) == 4)))
 			state.slot = 0;
 		if (op < 0x40 && ((op & 15) == 3 || (op & 15) == 11) && pair < 3 &&
-		    (state.reg[pair*2] || state.reg[pair*2+1])) state.adjusted = 1;
-		/* A small constant BC/DE index preserves the HL base for
-		 * relocation, without making the result an exact entry. */
-		if ((op == 0x09 || op == 0x19) && pointer_pair(&state, 2) &&
-		    (unsigned)pair_value(&state.literals, pair) <= 255) {
-			state.adjusted = 1;
+		    (other[0] || other[1])) {
+			int known = pointer_kind(other, com_address);
+			other[0] = known ? 3 : 0;
+			other[1] = known ? 4 : 0;
+		}
+		/* Either addend can be the base. Only a known byte-sized
+		 * offset preserves provenance, never an exact entry. */
+		if ((op == 0x09 || op == 0x19) &&
+		    ((pointer_kind(hl, com_address) && (unsigned)pair_value(&state.literals, pair) <= 255) ||
+		    (pointer_kind(other, com_address) && (unsigned)pair_value(&state.literals, 2) <= 255))) {
+			hl[0] = 3;
+			hl[1] = 4;
 			com_hint_step(&state.literals, bytes+pc);
 			pc = next;
 			continue;
@@ -245,16 +255,20 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 		if (!call) com_hint_step(&state.literals, bytes+pc);
 		if ((op >= 0x40 && op < 0x80 && op != 0x76 && ((op & 7) == 6 || reg == 6)) ||
 		    (op >= 0x80 && op < 0xc0 && (op & 7) == 6) ||
-		    op == 0x34 || op == 0x35 || op == 0x36 || op == 0xe9 || op == 0xf9) {
-			if (pointer_pair(&state, 2))
-				return state.adjusted || op == 0xf9 ? com_address : com_memory;
+		    op == 0x34 || op == 0x35 || op == 0x36 || op == 0xf9) {
+			int use = pointer_kind(hl, op == 0xf9 ? com_address : com_memory);
+			if (use) return use;
 		}
-		if (((op == 2 || op == 0x0a) && pointer_pair(&state, 0)) ||
-		    ((op == 0x12 || op == 0x1a) && pointer_pair(&state, 1)))
-			return state.adjusted ? com_address : com_memory;
+		if (op == 2 || op == 0x0a || op == 0x12 || op == 0x1a) {
+			int use = pointer_kind(other, com_memory);
+			if (use) return use;
+		}
 		if (op == 0xc3 || (op >= 0xc0 && (op & 7) == 2)) {
 			if (op == 0xc3) { pc = destination; continue; }
-			int use = pointer_path(bytes, kind, width, end, destination, state, nesting, budget, consumer);
+			/* Reserve part of the bounded search for the loop exit. */
+			unsigned share = *budget / 2, left = share;
+			int use = pointer_path(bytes, kind, width, end, destination, state, nesting, &left, consumer);
+			*budget -= share - left;
 			if (use) return use;
 		} else if (call) {
 			if (nesting < 8 && state.depth < 16) {
@@ -295,8 +309,8 @@ pointer_path(const unsigned char *bytes, const unsigned char *kind,
 				unsigned char old = state.reg[4+i]; state.reg[4+i] = state.stack[state.depth-1][i]; state.stack[state.depth-1][i] = old;
 			}
 		} else if (op == 0x2a && state.slot && destination == state.slot) {
-			state.reg[4] = 1;
-			state.reg[5] = 2;
+			hl[0] = state.saved[0];
+			hl[1] = state.saved[1];
 		} else if (op == 0x2a || (op < 0x40 && (op & 15) == 9)) state.reg[4] = state.reg[5] = 0;
 		else if ((op >= 0x80 && op < 0xc0) || (op >= 0xc0 && (op & 7) == 6) ||
 		    op == 0x0a || op == 0x1a || op == 0x3a || op == 0xdb ||

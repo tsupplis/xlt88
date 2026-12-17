@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as directory:
     fresh, same = fresh_compare(work, source, 'm80', 'wash', report)
     build('wsplit', source.read_bytes(), 'asm86', dialect='m80', compact=True)
     for case, argument, keys, token in cases:
-        for name in (fresh, same, 'wsplit'):
+        for name in (fresh, same, 'sized', 'wsplit'):
             assert execute(name, argument, input=keys, console=True) == baseline[case], (name, case)
             assert all((work / path).read_bytes() == data for path, data in contents.items())
     print('WASH compact 5/5 transcripts passed', flush=True)

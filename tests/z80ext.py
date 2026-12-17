@@ -7,6 +7,22 @@ program = """.z80
 org 100h
 ld ix,stacktop
 ld sp,ix
+ld bc,0
+xor a
+ld d,12h
+ld e,34h
+ld h,d
+ld l,e
+jp nz,fail
+ld a,b
+or c
+jp nz,fail
+ld a,h
+cp 12h
+jp nz,fail
+ld a,l
+cp 34h
+jp nz,fail
 ld bc,1234h
 push bc
 ld hl,(stacktop-2)
@@ -209,6 +225,22 @@ def flag_cases():
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     run, _ = source_case(work/'case.z80',work/'case.asm','z80')
+    pairs = '''ld ix,1
+ld bc,0
+xor a
+ld d,12h
+ld e,34h
+ld h,d
+ld l,e
+push af
+pop bc
+ret
+'''
+    run(pairs, '--emit=nasm')
+    code = (work/'case.asm').read_text().lower()
+    assert 'xor cx, cx' in code and 'mov dx, ' in code and 'mov bx, dx' in code, code
+    run(pairs.replace('xor a','push af\npop hl'), '--emit=nasm')
+    assert 'xor cx, cx' not in (work/'case.asm').read_text().lower()
     for op in ('djnz top', 'ld ix,100h', 'ld b,(iy-128)', 'ld (ix+127),7',
                'exx', "ex af,af'", 'bit 7,b', 'res 1,(hl)', 'set 3,(ix)',
                'daa', 'push af', 'pop af', 'ret po','jp pe,top'):
@@ -229,6 +261,13 @@ with tempfile.TemporaryDirectory() as directory:
             build('zext',program,flavor,'z80')
             result = execute('zext')
             assert b'Z80 EXT OK' in result and b'FAILED' not in result, (target,flavor,result)
+            build('zshared',program,flavor,'z80',options=['--opt-size'])
+            assert b'Z80 EXT OK' in execute('zshared')
+            if flavor == 'nasm':
+                plain = (work/'zext.asm').read_text()
+                shared = (work/'zshared.asm').read_text()
+                assert 'call L@zhelp' not in plain
+                assert shared.count('call L@zhelp2') >= 2 and shared.count('call L@zhelp3') >= 2
             build('zflag',flag_cases(),flavor,'z80')
             result = execute('zflag')
             assert b'FLAGS OK' in result, (target,flavor,result,ord(result[:1])-65)

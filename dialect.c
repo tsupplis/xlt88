@@ -103,7 +103,7 @@ parse_statement(const char *line, statement_t *stmt, enum syntax mode)
 			copy_token(following, after, end);
 			for (i = 0; following[i]; ++i) following[i] = tolower((unsigned char)following[i]);
 			if (z80)
-				label = *p == ':' || !strcmp(following, "equ");
+				label = *p == ':' || in_list("equ macro", following);
 			else label = *p == ':' || (m80 && in_list("equ macro set", following)) ||
 			    (mode == m80_source && start == line && conditional_label(token, following, after)) ||
 			    (start == line && *start && *start != ';' &&
@@ -194,7 +194,7 @@ parse_statement(const char *line, statement_t *stmt, enum syntax mode)
 		copy_token(stmt->first, start, p);
 	}
 	strcpy(stmt->comment, p);
-	return z80 ? z80_translate(stmt) : NULL;
+	return NULL;
 }
 
 /* Read CP/M text without counting CRLF twice. A record remains one physical
@@ -251,10 +251,32 @@ read_asm80(FILE *in, source_program_t *program)
 	return read_source(in, program, asm80);
 }
 
+static const char *
+zilog_statement(const char *text, statement_t *statement)
+{
+	return parse_statement(text, statement, zilog);
+}
+
 static int
 read_z80(FILE *in, source_program_t *program)
 {
-	return read_source(in, program, zilog);
+	if (!read_source(in, program, zilog)) return 0;
+	for (size_t i = 0; i < program->count; ++i) {
+		const char *op = program->records[i].statement.opcode;
+		if (!in_list("macro rept irp irpc if ife ifdef ifndef", op)) continue;
+		source_program_t raw = *program;
+		*program = (source_program_t){0};
+		int ok = zilog_expand(&raw, program, zilog_statement);
+		source_destroy(&raw);
+		if (!ok) return 0;
+		break;
+	}
+	/* Registers and indexed operands can be macro parameters. */
+	for (size_t i = 0; i < program->count; ++i) {
+		source_record_t *r = &program->records[i];
+		if (!r->problem) r->problem = z80_translate(&r->statement);
+	}
+	return 1;
 }
 
 const char *

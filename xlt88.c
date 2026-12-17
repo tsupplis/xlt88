@@ -30,6 +30,7 @@
 #include "drasm86.h"
 #include "target.h"
 #include "comread.h"
+#include "rel.h"
 
 /* Reject aliases before creating staging files. State input and output may
  * coincide; source and assembly must remain distinct from either state path. */
@@ -92,10 +93,51 @@ stage_output(const char *path, char **temporary)
 	return stream;
 }
 
+static int
+link_modules(const char *output, char **paths, size_t count)
+{
+	char *temporary = NULL;
+	FILE *inputs[256] = {0};
+	unsigned char libraries[256] = {0};
+	int ok = 0;
+	if (!count || count > 256) {
+		fputs("xlt88: --link needs 1 to 256 REL inputs\n", stderr);
+		return 1;
+	}
+	for (size_t i = 0; i < count; ++i) {
+		const char *path = paths[i];
+		if (!strncmp(path, "--library=", 10)) {
+			if (!i || !path[10]) {
+				fputs("xlt88: --library=FILE requires a preceding REL input and a filename\n", stderr);
+				goto done;
+			}
+			libraries[i] = 1;
+			path += 10;
+		}
+		if (same_path(path, output)) {
+			fputs("xlt88: linked image must differ from each REL input\n", stderr);
+			goto done;
+		}
+		inputs[i] = fopen(path, "rb");
+		if (!inputs[i]) { perror(path); goto done; }
+	}
+	FILE *out = stage_output(output, &temporary);
+	if (!out) { perror(output); goto done; }
+	ok = rel_link_search(inputs, libraries, count, out, stderr);
+	if (fclose(out)) { perror(output); ok = 0; }
+	if (ok && rename(temporary, output)) { perror(output); ok = 0; }
+done:
+	for (size_t i = 0; i < count; ++i) if (inputs[i]) fclose(inputs[i]);
+	if (temporary && !ok) unlink(temporary);
+	free(temporary);
+	return !ok;
+}
+
 static void
 usage(FILE *out)
 {
 	fputs("usage: xlt88 [options] input output\n"
+	    "       xlt88 --link image.com main.rel [module.rel | --library=file.rel] ...\n"
 	    "\nExamples:\n"
 	    "  xlt88 --target=cpm86 source.asm output.a86\n"
 	    "  xlt88 --target=msdos source.asm output.asm\n"
@@ -104,25 +146,30 @@ usage(FILE *out)
 	    "\nOptions:\n"
 	    "  --target=msdos|cpm86                  Operating system (default: msdos)\n"
 	    "  --model=8080|compact                 Flat (default) or split CP/M-86 ASM86 output\n"
+	    "  --dos-fat12                          DOS 1.x allocation bitmap and BSH/BLM/DSM only\n"
 	    "  --dos-sequential                     Separate DOS FCBs for reviewed sequential I/O\n"
-	    "  --dialect=asm80|m80|mac|rmac|z80|com  Input reader (default: asm80, CP/M ASM)\n"
-	    "  --emit=nasm|asm86|masm3|drasm86|asm80  Override output assembler\n"
+	    "  --dialect=asm80|m80|mac|rmac|z80|com|z80com  Input reader (default: asm80, CP/M ASM)\n"
+	    "  --emit=nasm|asm86|masm3|drasm86|asm80|z80  Override output assembler\n"
 	    "  --state-in=names.sym                 Read preferred symbol names\n"
+	    "  --state-rebind=names.sym             Match old names after source edits\n"
+	    "  --asm-map=input.sym                  Name labels by original address (HHHH NAME)\n"
 	    "  --state-out=names.sym                Write symbol naming state\n"
+	    "  --sccz80-console                      Adapt a reviewed SCCZ80 console COM (z80com)\n"
 	    "  --com-map=layout.map                 COM code/data/pointer annotations\n"
+	    "  --opt-size                           Share repeated code (flat, one extra stack word)\n"
 	    "  --opt-report                         Explain native optimizations on stdout\n"
 	    "  --trace-blocks                       Show control flow and register/flag liveness\n"
 	    "  --list-80                            List expanded source and original addresses\n"
 	    "  --list-86                            List assembly with source record numbers\n"
 	    "  --[no-]short-jumps                   Enable (default) or disable jump shortening\n"
 	    "  --return-flags=auto|all|unused       Infer (default), preserve or assume unused\n"
-	    "  --directives                         Read B/J/R/80/86 and NO forms in ;[...] lines\n"
+	    "  --directives                         Read ;[...] controls including CSEG/DSEG/AUTO and SIZE\n"
 	    "  --help                              Show this help\n"
 	    "\nOutput: .a86 selects ASM86; .asm and other extensions select NASM.\n"
 	    "Explicit --emit takes precedence. Extensions never select the OS or input reader.\n"
 	    "COM without --com-map discovers candidate code and writes output-stem.map.\n"
 	    "Automatic COM recovery is experimental; native emission requires a reviewed map.\n"
-	    "Use --emit=asm80 only to inspect the recovered source (exit 2, incomplete).\n"
+	    "Use --emit=asm80 for com or --emit=z80 for z80com (exit 2, incomplete).\n"
 	    "Exit codes: 0 translated, 1 error, 2 draft output written and review required.\n", out);
 }
 
@@ -170,6 +217,8 @@ int
 main(int argc, char *argv[])
 {
 	const backend_t *target = &msdos_backend;
+	backend_t disk_target;
+	int fat12 = 0;
 	emitter_t emitter = nasm_emitter;
 	target_program_t target_program = {0};
 	source_program_t program = {0};
@@ -179,13 +228,16 @@ main(int argc, char *argv[])
 	symbol_table_t symbols = {0};
 	const dialect_t *dialect = &asm80_dialect;
 	const char *input, *output, *state_in = NULL, *state_out = NULL, *com_map = NULL;
+	int (*read_names)(symbol_table_t *, FILE *, FILE *) = symbols_read;
 	char *assembly_temp = NULL, *state_temp = NULL;
 	char *map_path = NULL, *map_temp = NULL;
 	FILE *fp = NULL, *out = NULL, *state = NULL, *map = NULL;
 	int arg = 1, normalized = 0, result = 1, binary = 0;
-	int explicit_emit = 0, discovery = 0, sequential = 0;
+	int explicit_emit = 0, discovery = 0, sequential = 0, console = 0;
 	int (*render)(const target_program_t *, FILE *, FILE *) = NULL;
 
+	if (argc >= 3 && !strcmp(argv[1], "--link"))
+		return link_modules(argv[2], argv+3, (size_t)argc-3);
 	while (arg < argc && argv[arg][0] == '-') {
 		if (!strcmp(argv[arg], "--help")) { usage(stdout); return 0; }
 		if (!strncmp(argv[arg], "--emit=", 7)) explicit_emit = 1;
@@ -193,6 +245,7 @@ main(int argc, char *argv[])
 		else if (!strcmp(argv[arg], "--target=cpm86")) target = &cpm86_backend;
 		else if (!strcmp(argv[arg], "--model=8080")) target_program.compact = 0;
 		else if (!strcmp(argv[arg], "--model=compact")) target_program.compact = 1;
+		else if (!strcmp(argv[arg], "--dos-fat12")) fat12 = 1;
 		else if (!strcmp(argv[arg], "--dos-sequential")) sequential = 1;
 		else if (!strcmp(argv[arg], "--dialect=asm80")) { dialect = &asm80_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=z80")) { dialect = &z80_dialect; binary = 0; }
@@ -200,6 +253,8 @@ main(int argc, char *argv[])
 		else if (!strcmp(argv[arg], "--dialect=mac")) { dialect = &mac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=rmac")) { dialect = &rmac_dialect; binary = 0; }
 		else if (!strcmp(argv[arg], "--dialect=com")) binary = 1;
+		else if (!strcmp(argv[arg], "--dialect=z80com")) binary = 2;
+		else if (!strcmp(argv[arg], "--emit=z80")) normalized = 2;
 		else if (!strcmp(argv[arg], "--trace-blocks")) options.blocks = 1;
 		else if (!strcmp(argv[arg], "--list-80")) options.list80 = 1;
 		else if (!strcmp(argv[arg], "--list-86")) options.list86 = 1;
@@ -216,29 +271,62 @@ main(int argc, char *argv[])
 			else if (!strcmp(mode, "unused")) options.returns = return_unused;
 			else goto usage;
 		}
+		else if (!strcmp(argv[arg], "--opt-size")) target_program.opt_size = 1;
 		else if (!strcmp(argv[arg], "--opt-report")) {
 			target_program.report = report_decision;
 			target_program.report_context = &report;
 		}
+		else if (!strcmp(argv[arg], "--sccz80-console")) console = 1;
 		else if (!strncmp(argv[arg], "--com-map=", 10) && argv[arg][10]) com_map = argv[arg] + 10;
 		else if (!strcmp(argv[arg], "--emit=asm80")) normalized = 1;
 		else if (!strcmp(argv[arg], "--emit=nasm")) { normalized = 0; render = NULL; }
 		else if (!strcmp(argv[arg], "--emit=masm3")) { normalized = 0; render = masm_render; }
 		else if (!strcmp(argv[arg], "--emit=drasm86")) { normalized = 0; render = drasm86_render; }
 		else if (!strcmp(argv[arg], "--emit=asm86")) { normalized = 0; render = asm86_render; }
-		else if (!strncmp(argv[arg], "--state-in=", 11) && argv[arg][11]) state_in = argv[arg] + 11;
+		else if (!state_in && !strncmp(argv[arg], "--state-in=", 11) && argv[arg][11]) state_in = argv[arg] + 11;
+		else if (!state_in && !strncmp(argv[arg], "--state-rebind=", 15) && argv[arg][15]) {
+			state_in = argv[arg]+15;
+			read_names = symbols_rebind;
+		}
+		else if (!state_in && !strncmp(argv[arg], "--asm-map=", 10) && argv[arg][10]) {
+			state_in = argv[arg]+10;
+			read_names = symbols_map;
+		}
 		else if (!strncmp(argv[arg], "--state-out=", 12) && argv[arg][12]) state_out = argv[arg] + 12;
 		else if (!strcmp(argv[arg], "--")) { ++arg; break; }
 		else { fprintf(stderr, "xlt88: unknown option: %s\n", argv[arg]); goto usage; }
 		++arg;
 	}
 	if (argc - arg != 2) goto usage;
+	if ((normalized == 2 && (binary != 2 || state_in)) || (binary == 2 && normalized == 1)) {
+		fputs("xlt88: use --dialect=z80com --emit=z80 without --state-in for Zilog review output\n", stderr);
+		return 1;
+	}
+	if (target_program.opt_size && (normalized || target_program.compact)) {
+		fputs("xlt88: --opt-size requires flat native output\n", stderr);
+		return 1;
+	}
+	if (console && (binary != 2 || !com_map)) {
+		fputs("xlt88: --sccz80-console requires --dialect=z80com and a reviewed --com-map\n", stderr);
+		return 1;
+	}
+	if (fat12 && (normalized || target != &msdos_backend)) {
+		fputs("xlt88: --dos-fat12 requires native DOS output\n",stderr);
+		return 1;
+	}
 	if (sequential) {
 		if (normalized || target != &msdos_backend) {
 			fputs("xlt88: --dos-sequential requires native DOS output\n", stderr);
 			return 1;
 		}
 		target = &msdos_sequential_backend;
+	}
+	if (fat12) {
+		disk_target = *target;
+		msdos_enable_fat12(&disk_target);
+		target = &disk_target;
+		fputs("xlt88: DOS 1.x FAT12 only. Review read-only BDOS 27 and 31 consumers: "
+		    "one bit per cluster, only BSH/BLM/DSM available. Unsupported media terminate.\n",stderr);
 	}
 	configured |= directives || options.blocks || options.list80 || options.list86;
 	if (configured && normalized) {
@@ -273,7 +361,12 @@ main(int argc, char *argv[])
 		fputs("xlt88: input and output must differ\n", stderr);
 		return 1;
 	}
-	if (same_path(input, state_in) || same_path(input, state_out) ||
+	if (read_names == symbols_rebind && binary) {
+		fputs("xlt88: --state-rebind requires named text source\n", stderr);
+		return 1;
+	}
+	if ((read_names == symbols_map && same_path(state_in, state_out)) ||
+	    same_path(input, state_in) || same_path(input, state_out) ||
 	    same_path(output, state_in) || same_path(output, state_out) ||
 	    same_path(com_map, output) || same_path(com_map, state_out) ||
 	    same_path(com_map, input) || same_path(com_map, state_in)) {
@@ -303,7 +396,9 @@ main(int argc, char *argv[])
 	}
 	/* Both COM paths produce the same owned source as text readers. All
 	 * symbol reconciliation, lowering and emission below are shared. */
-	if (!(discovery ? com_analyze(fp, map, &program, stderr) :
+	if (!(console ? sccz80_read(fp, map, &program, stderr) :
+	    binary == 2 ? zcom_read(fp, discovery ? NULL : map, discovery ? map : NULL, &program, stderr) :
+	    discovery ? com_analyze(fp, map, &program, stderr) :
 	    binary ? com_read(fp, map, &program, stderr) : source_read(dialect, fp, input, &program))) {
 		fputs("xlt88: cannot read source program\n", stderr);
 		goto cleanup;
@@ -316,7 +411,7 @@ main(int argc, char *argv[])
 		if (rename(map_temp, map_path)) { perror(map_path); goto cleanup; }
 		fprintf(stderr, "xlt88: draft map written to %s; classification requires review\n", map_path);
 		if (!normalized) {
-			fputs("xlt88: COM recovery is incomplete; native output was not written. --emit=asm80 provides an inspection listing only, not a working translation\n", stderr);
+			fprintf(stderr, "xlt88: COM recovery is incomplete; native output was not written. --emit=%s provides an inspection listing only, not a working translation\n", binary == 2 ? "z80" : "asm80");
 			goto cleanup;
 		}
 	}
@@ -329,6 +424,8 @@ main(int argc, char *argv[])
 	if (configured) {
 		controls = calloc(program.count + 1, sizeof(*controls));
 		if (!controls) goto cleanup;
+		options.allow_sections = target_program.compact && dialect != &rmac_dialect;
+		options.allow_size = target_program.opt_size;
 		controls[0] = options;
 		target_program.controls = controls;
 		if (!listing_controls(&program, controls, directives, dialect == &asm80_dialect,
@@ -344,7 +441,7 @@ main(int argc, char *argv[])
 	if (state_in) {
 		state = fopen(state_in, "r");
 		if (!state) { perror(state_in); goto cleanup; }
-		if (!symbols_read(&symbols, state, stderr)) goto cleanup;
+		if (!read_names(&symbols, state, stderr)) goto cleanup;
 		fclose(state);
 		state = NULL;
 	}
@@ -357,7 +454,10 @@ main(int argc, char *argv[])
 	out = stage_output(output, &assembly_temp);
 	if (!out) { perror(output); goto cleanup; }
 	emitter.context = out;
-	if (normalized) {
+	if (normalized == 2) {
+		for (size_t i = 0; i < program.count; ++i)
+			if (fprintf(out, "%s\n", program.records[i].text) < 0) goto cleanup;
+	} else if (normalized) {
 		if (!emit_named_8080(&program, &symbols, out, stderr)) goto cleanup;
 	} else if (render) {
 		if (!render(&target_program, out, stderr)) goto cleanup;

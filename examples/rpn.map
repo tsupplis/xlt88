@@ -1,0 +1,65 @@
+# Reviewed SCCZ80 console port. Use --sccz80-console for native translation.
+# Preserve the unused DOS stub, mode strings and original CP/M exit as bytes.
+code 0100 0106
+data 0106 0134
+code 0134 0161
+data 0161 0165
+code 0165 0206
+data 0206 0224
+code 0224 0225
+data 0225 0226
+word 0226 0228
+data 0228 022a
+code 022a 1094
+word 1094 1096
+data 1096 1098
+word 1098 109a
+data 109a 109e
+code 109e 1303
+word 1303 1305
+data 1305 1309
+code 1309 1fd6
+data 1fd6 2336
+ptr 0184
+ptr 0191
+ptr 01a8
+ptr 01ae
+ptr 01eb
+ptr 022b
+ptr 0231
+ptr 0237
+ptr 023c
+ptr 0241
+ptr 0421
+ptr 0425
+ptr 0438
+ptr 044d
+ptr 0462
+ptr 047a
+ptr 048b
+ptr 04a0
+ptr 04a8
+ptr 04bd
+ptr 04d2
+ptr 04da
+ptr 04f1
+ptr 0505
+ptr 0509
+ptr 0519
+ptr 052c
+ptr 0551
+ptr 056f
+ptr 0579
+ptr 0629
+ptr 0639
+ptr 0793
+ptr 07ac
+ptr 0823
+ptr 084e
+ptr 0f20
+ptr 1009
+ptr 1027
+ptr 1d2e
+ptr 1dce
+ptr 1e44
+ptr 1e48

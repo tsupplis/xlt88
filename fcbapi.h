@@ -9,7 +9,7 @@ fcb_function(long function)
 {
 	return function == 15 || function == 16 || function == 20 ||
 	    function == 21 || function == 22 ||
-	    (function >= 33 && function <= 36);
+	    (function >= 33 && function <= 36) || function == 40;
 }
 
 #endif

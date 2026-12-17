@@ -1,5 +1,5 @@
 PROG =	xlt88
-OBJS = listing.o comhint.o comread.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o z80.o z80emit.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
+OBJS = rel.o listing.o comhint.o comread.o zcom.o sccz80.o rmac.o conbuf.o storage.o reset.o fcbdef.o fcbaddr.o flags.o flow.o farptr.o mexpr.o macro.o m80.o mac.o fcb.o xlt88.o dialect.o z80.o z80emit.o symbols.o state.o expr.o layout.o regions.o norm8080.o \
 	osrecog.o trans.o emitter.o target.o shrink.o nasm.o asm86.o asmfmt.o masm.o drasm86.o msdos.o cpm86.o compact.o inldata.o
 PYTHON = python3
 
@@ -84,7 +84,12 @@ test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog te
 	${PYTHON} tests/cpufinal.py
 	${PYTHON} tests/operands.py
 	${PYTHON} tests/comread.py
+	${PYTHON} tests/zcom.py
+	${PYTHON} tests/sccz80.py
+	${PYTHON} tests/clisp.py
+	${PYTHON} tests/sdcc.py
 	${PYTHON} tests/state.py
+	${PYTHON} tests/rel.py
 	${PYTHON} tests/layout.py
 	${PYTHON} tests/fileops.py
 	${PYTHON} tests/randio.py
@@ -99,11 +104,14 @@ test: ${PROG} tests/iface tests/expr tests/readers tests/shrink tests/osrecog te
 	${PYTHON} tests/drives.py
 	${PYTHON} tests/vtlbench.py
 	${PYTHON} tests/xltseq.py
+	${PYTHON} tests/speed.py
 	${PYTHON} tests/vtlscr.py
 	${PYTHON} tests/wash.py
 	${PYTHON} tests/washfile.py
 	${PYTHON} tests/washport.py
 	${PYTHON} tests/diskref.py
+	${PYTHON} tests/dosdisk.py
+	${PYTHON} tests/fat12.py
 
 .PHONY: all clean test
 
@@ -199,3 +207,7 @@ rmac.o mac.o m80.o dialect.o: dialect.h
 comread.o xlt88.o: comread.h
 comread.o comhint.o: comhint.h
 comread.o: dialect.h
+comread.o zcom.o: zcom.h
+comread.o sccz80.o: sccz80.h
+
+rel.o xlt88.o: rel.h

@@ -25,6 +25,7 @@ typedef struct region_plan {
 } region_plan_t;
 
 int regions_build(const source_program_t *, const symbol_table_t *, region_plan_t *, FILE *);
+int flat_fits(const symbol_table_t *, const target_program_t *, FILE *);
 int compact_regions(const source_program_t *, const symbol_table_t *, region_plan_t *, FILE *);
 int compact_transfers(const source_program_t *, const symbol_table_t *,
     const unsigned char *, compact_site_t *, FILE *);

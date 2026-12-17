@@ -49,11 +49,32 @@ object_size(const source_program_t *source, const symbol_table_t *symbols, const
 	return size;
 }
 
+/* Reviewed COM files retain initialized FCBs as DB runs. Only separate
+ * DOS slots can use those bytes without replacing their initial contents.
+ * Stop at any other label or directive, even when its address is adjacent. */
+static long
+initialized_fcb(const source_program_t *source, const symbol_table_t *symbols,
+    const symbol_t *object, size_t *record)
+{
+	long total = 0;
+	if (!object || object->is_equ || !object->line || object->source_address < 0) return 0;
+	*record = object->line - 1;
+	for (size_t i = *record; i < source->count && total < 36; ++i) {
+		const statement_t *s = &source->records[i].statement;
+		if ((i != *record && s->label[0]) || strcmp(s->opcode, "db")) break;
+		long pc = object->source_address + total;
+		long bytes = source_size(s, symbols, pc);
+		if (bytes <= 0 || bytes > 65536 - pc) break;
+		total += bytes;
+	}
+	return total;
+}
+
 /* R0..R2 are a shared 24-bit, 128-byte-record field. Accept only a
  * relocatable object-plus-constant expression, never a numeric source address.
  * Other metadata and indirect aliases retain the existing storage audit. */
 static const symbol_t *
-record_read(const symbol_table_t *symbols, const char *text, int width)
+record_field(const symbol_table_t *symbols, const char *text, int width)
 {
 	const char *error = NULL;
 	const symbol_t *object = NULL;
@@ -221,7 +242,9 @@ analyze(const source_program_t *source, const symbol_table_t *symbols,
 		if (separate && functions[i] == 35) {
 			/* The query must not invalidate an open native FCB. */
 			problem = "file size requires 36 bytes for the CP/M record count";
-			if (object_size(source, symbols, object) < 36) goto done;
+			size_t start;
+			if (object_size(source, symbols, object) < 36 &&
+			    initialized_fcb(source, symbols, object, &start) < 36) goto done;
 			if (!size_slot) {
 				if (plan->slots == 255) { problem = "too many sequential FCBs"; goto done; }
 				size_slot = ++plan->slots;
@@ -236,7 +259,12 @@ analyze(const source_program_t *source, const symbol_table_t *symbols,
 		const symbol_t *object = &symbols->items[j];
 		long size;
 		problem = "FCB must have dedicated DS storage of at least 33 bytes";
-		if (!storage_find(source, symbols, object, &i, &size) || size < 33) goto done;
+		if (!storage_find(source, symbols, object, &i, &size)) {
+			if (!separate) goto done;
+			problem = "separate FCB requires dedicated DS or initialized DB storage";
+			size = initialized_fcb(source, symbols, object, &i);
+		}
+		if (size < 33) goto done;
 		plan->grow[i] = !separate && size < 36;
 		allowed[i] = 1;
 		/* Another label at the object address is an untracked alias. */
@@ -350,13 +378,18 @@ analyze(const source_program_t *source, const symbol_table_t *symbols,
 		if (equal(stmt->opcode, "rdpair") && equal(stmt->second, "sp")) {
 			problem = "stack storage is not proven separate from FCBs"; goto done;
 		}
-		if (equal(stmt->opcode, "lda") || equal(stmt->opcode, "lhld") ||
+		int store_record = equal(stmt->opcode, "sta") || equal(stmt->opcode, "shld") ||
+		    equal(stmt->opcode, "wrpair");
+		if (store_record || equal(stmt->opcode, "lda") || equal(stmt->opcode, "lhld") ||
 		    equal(stmt->opcode, "rdpair")) {
 			const symbol_t *address = binding(symbols, stmt->first);
-			const symbol_t *record = record_read(symbols, stmt->first,
-			    equal(stmt->opcode, "lda") ? 1 : 2);
+			const symbol_t *record = record_field(symbols, stmt->first,
+			    equal(stmt->opcode, "lda") || equal(stmt->opcode, "sta") ? 1 : 2);
 			if (record && !record->is_equ && objects[record->id - 1] &&
-			    object_size(source, symbols, record) >= 36) allowed[i] = 1;
+			    object_size(source, symbols, record) >= 36) {
+				if (store_record) continue;
+				allowed[i] = 1;
+			}
 			if (!allowed[i] && (!address || address->is_equ || address->source_address < 0)) {
 				problem = "direct memory address cannot be audited for FCB aliases"; goto done;
 			}
@@ -385,7 +418,7 @@ analyze(const source_program_t *source, const symbol_table_t *symbols,
 			    !storage_find(source, symbols, buffer, &storage, &size) || size < 128) goto done;
 		}
 
-		/* Conservative first slice: only the proved copier may write memory.
+		/* Apart from R0..R2 only the proved copier may write memory.
 		 * Reject stack/pointer tricks and dynamically computed transfers too. */
 		problem = "unproven memory write or pointer escape in FCB program";
 		if (equal(stmt->opcode, "sta") || equal(stmt->opcode, "shld") || equal(stmt->opcode, "stax") ||

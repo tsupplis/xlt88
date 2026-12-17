@@ -5,6 +5,7 @@
 typedef int (*macro_eval_t)(void *, const char *, long *);
 
 typedef struct macro {
+	statement_parser_t parse;
 	char name[256];
 	char parameters[32][256];
 	char locals[32][256];

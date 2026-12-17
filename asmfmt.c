@@ -19,6 +19,7 @@ typedef struct asm_context {
 	unsigned eval_depth;
 	size_t current_equ;
 	const char *location;
+	const output_t *end, *omit;
 	int failed;
 } asm_context_t;
 
@@ -160,6 +161,28 @@ has_location(const expr_t *tree)
 	return tree && (tree->kind == expr_location || has_location(tree->left) || has_location(tree->right));
 }
 
+/* MASM 3 runs out of symbol space on large Z80 programs. The private
+ * P/V join in z80emit's overflow sequence has one incoming jump. Within
+ * this exact sequence EB disp8 skips 80 E4 imm8, hence $+5. Keep named
+ * labels for long branches, other instruction shapes and other dialects. */
+static int
+masm_pv_skip(const output_t *event, const output_t *end)
+{
+	if (!event->short_branch || strcmp(event->text, "jmp") ||
+	    event->operands[0].kind != operand_internal_label ||
+	    strcmp(event->operands[0].text, "zpv") || end-event < 6) return 0;
+	const output_t *mask = event+3;
+	long site = event->operands[1].value;
+	return event[1].kind == output_line_end &&
+	    event[2].kind == output_internal_definition && !strcmp(event[2].text, "zno") &&
+	    event[2].operands[0].value == site &&
+	    mask->kind == output_instruction && !strcmp(mask->text, "and") &&
+	    mask->operands[0].kind == operand_register && !strcmp(mask->operands[0].text, "ah") &&
+	    mask->operands[1].kind == operand_immediate && mask->operands[1].value == 251 &&
+	    event[4].kind == output_line_end && event[5].kind == output_internal_definition &&
+	    !strcmp(event[5].text, "zpv") && event[5].operands[0].value == site;
+}
+
 static void
 write_asm86(void *context, const output_t *event)
 {
@@ -196,6 +219,11 @@ write_asm86(void *context, const output_t *event)
 	case output_instruction: {
 		unsigned long memory = ctx->memory;
 		ctx->reserved_tail = 0;
+		if (ctx->masm && masm_pv_skip(event, ctx->end)) {
+			fputs("\tjmp short $+5", out);
+			ctx->omit = event+5;
+			break;
+		}
 		for (i = 0; i < 2; ++i) {
 			const operand_t *op = &event->operands[i];
 			if ((op->kind == operand_memory || op->kind == operand_byte_memory) && op->expression)
@@ -220,7 +248,12 @@ write_asm86(void *context, const output_t *event)
 		if (first->value) { write_name(ctx, event->text); fputs(":\n", out); }
 		else ctx->current_equ = (size_t)(find_name(ctx, event->text) - ctx->names);
 		break;
-	case output_internal_definition: internal_label(out, event->text, first->value); fputs(":\n", out); break;
+	case output_internal_definition:
+		if (event != ctx->omit) {
+			internal_label(out, event->text, first->value);
+			fputs(":\n", out);
+		}
+		break;
 	case output_equate: {
 		long constant;
 		asm_name_t *item = &ctx->names[ctx->current_equ];
@@ -363,6 +396,7 @@ asmfmt_render(const target_program_t *program, FILE *out, FILE *diagnostics, asm
 			free(ctx.names); return 0;
 		}
 	}
+	if (program->count) ctx.end = program->events + program->count;
 	if (!target_render(program, &emitter, out)) ctx.failed = 1;
 	/* GENCMD sizes each group from initialized bytes in H86. Anchor the
 	 * end of DSEG even for an empty group or a trailing RB declaration. */

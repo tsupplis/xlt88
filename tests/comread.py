@@ -333,6 +333,14 @@ with tempfile.TemporaryDirectory() as directory:
         assert result.returncode == 2, result.stderr
         assert bool(re.search(r'l0110:\s+ret', listing.read_text())) == expected
 
+    # DAD D adjusts HL only. DE still identifies the original string,
+    # even if it is restored from the stack after the addition.
+    for i, (body, expected) in enumerate((('19', 'data'), ('19eb', 'unknown'),
+                                         ('d519d1', 'data'), ('19e5d1', 'unknown'))):
+        code = bytes.fromhex('110001210100'+body+'0e09cd0500c30000')
+        code = code[:1]+bytes([len(code)])+code[2:]
+        layout, _ = discover(f'base{i}', code+b'A$')
+        assert f'{expected} {256+len(code):04x} ' in layout, layout
     # Address use, not an in-image number alone, supplies ptr candidates.
     for name, data, pointers in (
         ('before', '0e09110b01cd0500c300004124', {0x102}),
@@ -343,6 +351,13 @@ with tempfile.TemporaryDirectory() as directory:
         ('replace', '210a01210a017ec300002a', {0x103}),
         ('integer', '11080121000019c92a', set()),
         ('indexed', '210901110100197ec9002a', {0x100}),
+        ('bcbase', '010901210100097ec9002a', {0x100}),
+        ('debase', '210100110901197ec9002a', {0x103}),
+        ('stackidx', '110b0121010019e5c10ac9002a', {0x100}),
+        ('rebase', '110901210100191ac9002a', {0x100}),
+        ('lostidx', '11090121010067197ec92a', set()),
+        ('numeric', '11090121010019c900002a', set()),
+        ('exitidx', '110901c203011ac9002a', {0x100}),
         ('unread', '21090111010019c900002a', set()),
         ('double', '210901297ec90000002a', set()),
         ('callee', '210b01cd0901c300007ec92a', {0x100}),

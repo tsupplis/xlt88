@@ -1,0 +1,2 @@
+# SDCC 4.5.0. Two indirect returns through HL, no inline data.
+code 0100 0269

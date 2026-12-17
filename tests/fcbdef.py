@@ -54,7 +54,10 @@ with tempfile.TemporaryDirectory() as directory:
         for addr in ('67h', '68h', '7fh'):
             z80_access(f'ld ({addr}),{pair}')
             z80_access(f'ld {pair},({addr})')
-        z80_access(f'ld (7dh),{pair}')
+        for offset in (32,33,34,35):
+            inside = offset in (33,34)
+            z80_access(f'ld ({0x5c+offset:x}h),{pair}',safe=inside)
+            z80_access(f'ld (handle+{offset}),{pair}',private=True,safe=inside)
         z80_access(f'ld {pair},(7eh)', safe=True)
         z80_access(f'ld (66h),{pair}', safe=True)
         z80_access(f'ld (handle-1),{pair}', private=True)

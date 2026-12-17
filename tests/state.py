@@ -83,6 +83,26 @@ with tempfile.TemporaryDirectory() as directory:
         assert output.read_text() == 'preserve'
         assert state.read_text() == text
     state.write_text(json.dumps(edited))
+    changed = root/'moved.asm'
+    changed.write_text('newitem equ 1\n nop\n'+source.read_text().replace(' end start',' end'))
+    run('--state-in='+str(state),src=changed,ok=False)
+    run(src=changed)
+    moved = assemble(output)
+    run('--state-rebind='+str(state),src=changed)
+    assert 'named_msg' in output.read_text() and assemble(output)==moved
+    for edit in ('print equ 8', 'other equ 9'):
+        changed.write_text(source.read_text().replace('print equ 9',edit))
+        run('--state-rebind='+str(state),src=changed,ok=False)
+    names = root/'asm.sym'
+    names.write_bytes(b'0100 ENTRYPT\t010B MESSAGE\r\n\x1a')
+    run('--asm-map='+str(names))
+    assert 'ENTRYPT' in output.read_text() and 'MESSAGE' in output.read_text() and assemble(output)==baseline
+    for bad in ('0100 name 0100 other','0100 print','0101 unknown','0100 @bad','0100 name junk',''):
+        names.write_text(bad)
+        output.write_text('preserve')
+        run('--asm-map='+str(names),ok=False)
+        assert output.read_text()=='preserve'
+    run('--asm-map='+str(names),dest=names,ok=False)
     source.write_text(source.read_text().replace("'msg$'", "'changed$'"))
     run('--state-in=' + str(state), ok=False)
     # Output/state aliases never overwrite the source or state input.

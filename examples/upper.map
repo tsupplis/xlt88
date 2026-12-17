@@ -1,0 +1,10 @@
+# SDCC 4.5.0 Z80 uppercase filter. Two initialized 36-byte FCBs.
+code 0100 0106
+data 0106 014e
+code 014e 01d4
+ptr 014e
+ptr 0157
+ptr 0160
+ptr 0169
+ptr 0172
+ptr 017b

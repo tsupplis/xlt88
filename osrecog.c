@@ -246,6 +246,63 @@ memory_loads(const source_program_t *program, resolve_value_t resolve,
 	return found;
 }
 
+/* A small straight-line leaf can update a counter without changing C.
+ * Reject branches, stack operations and any unrecognized side effects. */
+static int
+counter_leaf(const source_program_t *p, long start)
+{
+	if (start < 0) return 0;
+	for (size_t j = start; j < p->count && j-(size_t)start < 16; ++j) {
+		const statement_t *s = &p->records[j].statement;
+		if (p->records[j].problem) return 0;
+		if (!strcmp(s->opcode, "ret")) return 1;
+		if (*s->opcode && !one_of("lda sta adi sui ani ori xri cpi nop", s->opcode) &&
+		    !(one_of("inr dcr", s->opcode) && reg_index(s->first) == 0)) return 0;
+	}
+	return 0;
+}
+
+/* The join at the loop header loses C after a POP. Recover only the
+ * guarded preheader candidates for the enclosed CALL 5. Never export
+ * these as register facts, even if the set has a single member. */
+void
+guard_saved_selectors(const source_program_t *p, os_values_t *sets)
+{
+	const source_binding_t *b = p->bindings;
+	for (size_t end = 0; end < p->count; ++end) {
+		long start = b[end].target;
+		if (start <= 0 || (size_t)start >= end || end-start > 32 ||
+		    !one_of("jz jnz jc jnc jp jm jpe jpo", p->records[end].statement.opcode)) continue;
+		const statement_t *prev = &p->records[start-1].statement;
+		os_values_t saved = sets[start-1];
+		if (!saved.guarded || !saved.count ||
+		    !(!*prev->opcode || one_of("nop cpi ani", prev->opcode) ||
+		      (one_of("mov mvi", prev->opcode) && reg_index(prev->first) != 2))) continue;
+		int stack[8], depth = 0;
+		size_t call = 0, i;
+		for (i = start; i < end; ++i) {
+			const statement_t *s = &p->records[i].statement;
+			if (p->records[i].problem || b[i].indirect_entry ||
+			    (i != (size_t)start && (*s->label || b[i].internal))) break;
+			if (!*s->opcode) continue;
+			if (!call && !strcmp(s->opcode, "push") && depth < 8) {
+				stack[depth++] = reg_index(s->first);
+				if (stack[0] != 1) break;
+			} else if (!call && depth && !strcmp(s->opcode, "call") &&
+			    b[i].address == 5 && b[i].target < 0) call = i;
+			else if (call && depth && !strcmp(s->opcode, "pop") &&
+			    stack[depth-1] == reg_index(s->first)) --depth;
+			else if (call && !depth && (one_of("ani cpi ora nop", s->opcode) ||
+			    (!strcmp(s->opcode, "call") && counter_leaf(p, b[i].target)))) continue;
+			else break;
+		}
+		if (i != end || depth || !call || sets[call].count) continue;
+		for (i = 0; i < p->count; ++i)
+			if (i != end && b[i].target >= start && b[i].target <= (long)end) break;
+		if (i == p->count) sets[call] = saved;
+	}
+}
+
 int
 recognize_os_sets(const source_program_t *program, resolve_value_t resolve,
     void *symbols, os_values_t **functions)

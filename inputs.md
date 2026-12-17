@@ -17,8 +17,11 @@ byte offsets in expanded x86 code. Fixed origins reject target overflow.
 Select `--dialect=z80` for plain Zilog text. Operations can start in column one.
 Use `label:` for labels and `name EQU expression` for constants. An optional
 `.Z80` line is accepted. Use ASM80 expressions, `ORG`, `ALIGN`, `END`, and
-`DB/DW/DS` or `DEFB/DEFW/DEFS`. Macro expansion and mode switching are outside
-this reader. The COM reader still decodes 8080 instructions only.
+`DB/DW/DS` or `DEFB/DEFW/DEFS`. Macro definitions use
+`name MACRO arg1,arg2` and `ENDM`. The shared expander supports LOCAL,
+REPT and conditional blocks such as IF/ELSE/ENDIF. Use at most two arguments
+per call. Zilog SET remains a bit instruction. Mode switching and INCLUDE
+are unsupported. Select `z80com` for Z80 binary input.
 
 | Group | Accepted forms |
 | --- | --- |
@@ -110,7 +113,63 @@ Modules without section declarations use automatic placement. ASEG requires
 flat output.
 NAME is metadata; PUBLIC must resolve locally, with six-character collision
 checks. Relocatable+absolute and matching-section subtraction are supported.
-No REL linking, EXTRN/COMMON, phase directives, mixed absolute/relocatable
-placement, labelled switches or ORG inside relocatable sections.
+The source reader rejects EXTRN/COMMON, phase directives, mixed absolute
+and relocatable placement, labelled switches and ORG inside relocatable sections.
 
-[COM input](com.md) is a separate annotated-binary reader, not yet closed.
+## LINK-80 objects
+
+`./xlt88 --link app.com examples/main.rel examples/show.rel` places all program sections in
+input order from 0100h, followed by named COMMON blocks and then data. Reserved bytes
+start at zero. The first module must start with code. A declared start
+must resolve to 0100h. Run [COM recovery](com.md) on the linked image,
+using `--dialect=com` or `--dialect=z80com` as appropriate.
+
+| Supported records | Limits |
+| --- | --- |
+| Module names, entries, section sizes, location changes, literal bytes and relocated words | Declared section sizes, up to 256 modules, 4,096 definitions and 131,072 records including file markers |
+| External and local chains, plus offsets | Missing names, duplicate definitions, cycles, overlaps and section overruns reject. |
+| Named COMMON declarations, selection and relocated addresses | Up to 256 uninitialized blocks, in first declaration order. The first declaration must be the largest. Each module declares its own accessible size. |
+| `--library=file.rel` or `--library=file.irl` | After an explicit input, a single forward scan loads members advertising a currently unresolved entry. Skipped members count toward input limits. |
+| End module and end file | Byte-aligned modules. Zero, FFh or Ctrl-Z padding after the file marker. |
+
+This subset follows section 1.6 of the [Digital Research LINK-80 guide](https://www.bitsavers.org/pdf/digitalResearch/cpm/LINK-80_Operators_Guide_Dec80.pdf#page=15).
+Initialized COMMON, absolute placement, vendor extensions and
+SDCC's ASCII REL format are outside this subset.
+
+The [two-module example](tests/rel.py) uses saved RMAC 1.1 objects.
+MAIN calls SHOW's public PUTMSG twice. SHOW reads a dollar-terminated
+string from its data section. The 21 linked bytes match LINK 1.31
+exactly after accounting for its 107 trailing Ctrl-Z bytes. The original
+program and eight native builds print `OKOK`. The test checks the
+reference digest and imports the saved LINK symbol map. Building and
+testing require neither RMAC nor LINK.
+
+```sh
+./xlt88 --link pair.com examples/main.rel examples/show.rel
+./xlt88 --dialect=com --emit=asm80 pair.com pair.asm
+# Exit 2. Review pair.map and pair.asm before translation.
+./xlt88 --dialect=com --com-map=pair.map --asm-map=examples/pair.sym pair.com native.asm
+```
+
+### Shared storage and library selection
+
+`./xlt88 --link blocks.com examples/drive.rel --library=examples/blocks.rel`
+
+The saved RMAC 1.1 driver calls FILL and WRITE from a LIB 1.1 library.
+FILL copies 256 bytes from data into SHARE. WRITE checks the numeric
+sequence after the message and prints `SHARED BLOCK OK`. UNUSED has a
+missing external and is skipped. Passing the library as an ordinary
+input includes UNUSED and fails. Repeat a library argument to search
+earlier members again after later references appear.
+
+For [indexed IRL libraries](https://seasip.info/Cpm/irl.html), the linker
+checks the header, padded length and up to 4,096 index entries against
+the actual member offsets and public names, including skipped members.
+Names must fit the seven-character REL limit. The linker still reads the
+stream in order. Tests wrap the saved LIB library in a generated index.
+An original IRL archive has yet to be verified.
+
+The [test](tests/rel.py) compares the image against the LINK 1.31
+digest after adding 80 trailing Ctrl-Z bytes, then uses a reviewed layout
+and [symbol map](examples/blocks.sym) for eight native executions. No
+assembler or librarian for the original objects is needed by the test.

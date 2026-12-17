@@ -162,6 +162,58 @@ add_word(const emitter_t *out, operand_t src)
 }
 
 static void
+exchange_bank(const emitter_t *out, int af)
+{
+	bank(out);
+	if (af) {
+		pack(out);
+		step(out, "xchg", reg("ax"), slot(10));
+		unpack(out);
+	} else {
+		step(out, "xchg", reg("cx"), slot(4));
+		step(out, "xchg", reg("dx"), slot(6));
+		step(out, "xchg", reg("bx"), slot(8));
+	}
+}
+
+enum z80_helper
+z80_helper_for(const statement_t *s)
+{
+	if (s->index_reg) return z80_inline;
+	if (!strcmp(s->opcode,"dad")) return z80_add;
+	if (!strcmp(s->opcode,"exx")) return z80_exx;
+	if (!strcmp(s->opcode,"exaf")) return z80_exaf;
+	return z80_inline;
+}
+
+/* Snapshot the addend before CALL changes SP. MOV, CALL and RET leave
+ * the original S/Z/PV and the computed H/C undisturbed. */
+void
+z80_shared_call(const emitter_t *out, enum z80_helper id, operand_t src)
+{
+	if (id == z80_add) step(out, "mov", reg("si"), src);
+	branch(out, "call", "zhelp", id);
+}
+
+void
+z80_helpers(const emitter_t *out, const unsigned counts[z80_helper_count])
+{
+	int started = 0;
+	for (unsigned i = z80_add; i < z80_helper_count; ++i) {
+		if (counts[i] < 2) continue;
+		if (!started) branch(out, "jmp", "zbody", 0);
+		started = 1;
+		label(out, "zhelp", i);
+		if (i == z80_add) {
+			bank(out);
+			add_word(out, reg("si"));
+		} else exchange_bank(out, i == z80_exaf);
+		step(out, "ret", none, none);
+	}
+	if (started) label(out, "zbody", 0);
+}
+
+static void
 carry_word(const emitter_t *out, operand_t src, unsigned long site, int subtract)
 {
 	const char *op = subtract ? "sbb" : "adc";
@@ -479,20 +531,16 @@ indexed_alu:
 	} else if (!strcmp(op, "inreg") || !strcmp(op, "outreg")) {
 		bank(out);
 		register_port(out, dst, *op == 'i');
-	} else if (!strcmp(op, "exx")) {
+	} else if (!strcmp(op, "exx") || !strcmp(op, "exaf")) {
+		exchange_bank(out, !strcmp(op, "exaf"));
+	} else if (!strcmp(op, "pushaf") || !strcmp(op, "popaf")) {
 		bank(out);
-		step(out, "xchg", reg("cx"), slot(4));
-		step(out, "xchg", reg("dx"), slot(6));
-		step(out, "xchg", reg("bx"), slot(8));
-	} else if (!strcmp(op, "pushaf") || !strcmp(op, "popaf") || !strcmp(op, "exaf")) {
-		bank(out);
-		if (strcmp(op, "popaf")) pack(out);
 		if (!strcmp(op, "pushaf")) {
+			pack(out);
 			step(out, "push", reg("ax"), none);
 			step(out, "xchg", reg("al"), reg("ah"));
 		} else {
-			if (!strcmp(op, "popaf")) step(out, "pop", reg("ax"), none);
-			else step(out, "xchg", reg("ax"), slot(10));
+			step(out, "pop", reg("ax"), none);
 			unpack(out);
 		}
 	} else if (!strcmp(op, "daa")) {

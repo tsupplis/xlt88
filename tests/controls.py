@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess
 import tempfile
-from toolrun import exe, runner
+from toolrun import exe, runner, root
 
 sample = """ org 100h
  mvi a,10h
@@ -49,6 +49,27 @@ ok: db 'OK$'
  end
 """
 
+# Exercise the shared setup on changing data, plus a separate entry
+# that bypasses a load. The helper must leave the return stack intact.
+shared = ' org 100h\n' + ''.join(
+    f' lxi h,{n}\n shld cell\n lhld cell\n call check\n cpi {n}\n jnz bad\n'
+    for n in range(1,8)) + """ lxi h,42
+ jmp direct
+ lhld cell
+direct: call check
+ cpi 42
+ jnz bad
+ lxi d,ok
+ mvi c,9
+ call 5
+bad: jmp 0
+check: mov a,l
+ ret
+cell: dw 0
+ok: db 'OK$'
+ end
+"""
+
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     source = work/'test.80'
@@ -65,6 +86,23 @@ with tempfile.TemporaryDirectory() as directory:
         return output.read_text().rstrip('\x1a'), result.stdout.decode(), result.stderr.decode()
 
     plain, _, _ = translate(sample)
+    assert translate(sample,'--opt-size')[0] == plain
+    translate(sample,'--opt-size','--emit=asm80',reject=True)
+    translate(sample,'--opt-size','--target=cpm86','--emit=asm86','--model=compact',reject=True)
+    diagnostic = (root/'examples/tst8080.asm').read_text().rstrip('\x1a')
+    sized, decisions, _ = translate(diagnostic,'--opt-size','--opt-report')
+    assert '\tapplied\topt-size\t' in decisions and 'call L@size' in sized
+    assert translate(diagnostic,'--opt-size')[0] == sized
+    assert 'call L@setup' in translate(shared,'--opt-size','--return-flags=all')[0]
+    def setup_group(n):
+        return ' org 100h\n' + ' mvi e,42\n call useit\n'*n + ' jmp 0\nuseit: mov a,e\n ret\n end\n'
+    assert 'call L@setup' in translate(setup_group(6),'--opt-size')[0]
+    assert 'call L@setup' not in translate(setup_group(4),'--opt-size')[0]
+    scoped_setup = setup_group(6).replace(' org 100h', ' org 100h\n;[NOSIZE]\n mvi e,42\n call useit\n;[SIZE]')
+    code = translate(scoped_setup,'--opt-size','--directives')[0]
+    assert code.count('call L@setup') == 6 and code.count('call $useit') == 1, code
+    for bad in (';[SIZE]', ';[NOSIZE]', ';[CSEG]', ';[DSEG]', ';[AUTO]'):
+        translate(bad+'\n'+sample,'--directives',reject=True)
     code, trace, _ = translate(sample, '--trace-blocks', '--list-80', '--list-86')
     assert plain == code
     assert 'block\t9\t10\t' in trace and 'next=11' in trace
@@ -142,6 +180,10 @@ top: nop
             # Exercise long conditional branches, preserving live Z across a return.
             build('ctrl', sample, flavor, options=('--no-short-jumps', '--return-flags=all'))
             assert execute('ctrl').strip() == b'OK'
+            build('share', shared, flavor, options=('--opt-size','--return-flags=all'))
+            assert execute('share',timeout=5).strip() == b'OK'
+            build('sized', diagnostic, flavor, options=('--opt-size',))
+            assert b'CPU IS OPERATIONAL' in execute('sized',timeout=10)
             build('unused', split, flavor, options=('--directives',))
             assert execute('unused').strip() == b'OK'
 print('Translation controls and listings passed on both targets and four emitters')

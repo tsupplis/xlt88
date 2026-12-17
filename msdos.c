@@ -4,6 +4,8 @@
 #include "reset.h"
 #include "conbuf.h"
 
+static void user_area(const emitter_t *, unsigned long);
+static void free_space(const emitter_t *, unsigned long);
 static void file_int(const emitter_t *, long);
 
 static void
@@ -75,6 +77,9 @@ bdos(const emitter_t *out, long function, unsigned long site)
 		returns_byte = 1;
 		service = "DOS rename, old name at +1 and new name at +17";
 		break;
+	case 32:
+		user_area(out, site);
+		return bdos_single_user;
 	case 25:
 		returns_byte = 1;
 		service = "DOS get current drive";
@@ -82,6 +87,9 @@ bdos(const emitter_t *out, long function, unsigned long site)
 	case 26:
 		service = "DOS set DTA from DS:DX";
 		break;
+	case 46:
+		free_space(out, site);
+		return bdos_space_result;
 	default:
 		return 0;
 	}
@@ -161,8 +169,9 @@ file_call(const emitter_t *out, long function, unsigned long site)
 		instruction(out, "mov", operand(operand_byte_memory, "si"), operand(operand_register, "al"));
 		emit(out, output_line_end, NULL, no_operand, no_operand);
 	}
-	file_int(out, function);
-	if (function == 34) {
+	if (function == 40) file_branch(out, "call", "zwrite", 0);
+	else file_int(out, function);
+	if (function == 34 || function == 40) {
 		/* DOS combines allocation failures into status 1. CP/M random
 		 * write uses 2 for allocation failure (sequential write uses 1).
 		 * DOS cannot distinguish the CP/M directory-full status 5. */
@@ -214,6 +223,82 @@ step(const emitter_t *out, const char *op, operand_t a, operand_t b)
 #define reg(name) operand(operand_register, name)
 #define mem(name) operand(operand_memory, name)
 #define imm(n) value(operand_immediate, n)
+
+/* BDOS 46 writes a 24-bit count of free 128-byte records at the current
+ * DMA. Check the DOS version and range before touching the caller's DTA.
+ * The cluster product must fit one word before multiplying by free clusters. */
+static void
+free_space(const emitter_t *out, unsigned long site)
+{
+	step(out, "push", reg("es"), no_operand);
+	step(out, "push", reg("dx"), no_operand);
+	step(out, "xor", reg("al"), reg("al"));
+	file_int(out, 0x30);
+	step(out, "pop", reg("dx"), no_operand);
+	step(out, "cmp", reg("al"), imm(2));
+	file_branch(out, "jb", "nofree", site);
+	step(out, "cmp", reg("dl"), imm(16));
+	file_branch(out, "jae", "nofree", site);
+	step(out, "inc", reg("dl"), no_operand);
+	file_int(out, 0x36);
+	step(out, "cmp", reg("ax"), imm(65535));
+	file_branch(out, "je", "nofree", site);
+	step(out, "test", reg("cx"), imm(127));
+	file_branch(out, "jnz", "nofree", site);
+	step(out, "mov", reg("si"), reg("cx"));
+	step(out, "mov", reg("cl"), imm(7));
+	step(out, "shr", reg("si"), reg("cl"));
+	step(out, "mul", reg("si"), no_operand);
+	file_branch(out, "jc", "nofree", site);
+	step(out, "or", reg("ax"), reg("ax"));
+	file_branch(out, "jz", "nofree", site);
+	step(out, "mul", reg("bx"), no_operand);
+	step(out, "or", reg("dh"), reg("dh"));
+	file_branch(out, "jnz", "nofree", site);
+	step(out, "push", reg("ax"), no_operand);
+	step(out, "push", reg("dx"), no_operand);
+	file_int(out, 0x2f);
+	step(out, "pop", reg("dx"), no_operand);
+	step(out, "pop", reg("ax"), no_operand);
+	step(out, "push", reg("ds"), no_operand);
+	step(out, "push", reg("es"), no_operand);
+	step(out, "pop", reg("ds"), no_operand);
+	step(out, "mov", mem("bx"), reg("ax"));
+	step(out, "add", reg("bx"), imm(2));
+	step(out, "mov", mem("bx"), reg("dl"));
+	step(out, "pop", reg("ds"), no_operand);
+	step(out, "xor", reg("bx"), reg("bx"));
+	file_branch(out, "jmp", "freeret", site);
+	file_label(out, "nofree", site);
+	step(out, "mov", reg("bx"), imm(0x1ff));
+	file_label(out, "freeret", site);
+	step(out, "pop", reg("es"), no_operand);
+	step(out, "mov", reg("ch"), reg("bh"));
+	instruction(out, "mov", reg("al"), reg("bl"));
+}
+
+/* A DOS drive has one visible namespace. Never let a request to
+ * switch to another user continue with the original user's files. */
+static void
+user_area(const emitter_t *out, unsigned long site)
+{
+	operand_t message = { .kind = operand_expression, .text = "'DOS supports only user 0$'", .resolve = literal_name };
+	step(out, "cmp", reg("dl"), imm(255));
+	file_branch(out, "je", "userzero", site);
+	step(out, "or", reg("dl"), reg("dl"));
+	file_branch(out, "jz", "userzero", site);
+	file_branch(out, "call", "usererr", site);
+	emit(out, output_data_bytes, NULL, message, no_operand);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+	file_label(out, "usererr", site);
+	step(out, "pop", reg("dx"), no_operand);
+	file_int(out, 9);
+	exit_program(out);
+	emit(out, output_line_end, NULL, no_operand, no_operand);
+	file_label(out, "userzero", site);
+	step(out, "xor", reg("al"), reg("al"));
+	instruction(out, "mov", reg("bl"), reg("al"));
+}
 
 static void
 copy_bytes(const emitter_t *out, const char *label, int length, int clear)
@@ -373,12 +458,88 @@ search_bdos(const emitter_t *out, long function, unsigned long site)
 	return bdos(out, function, site);
 }
 
+/* DOS AH=28h is block write. Use AH=22h for each missing 128-byte
+ * record, then write the requested record from the application's DTA.
+ * DI holds the native FCB and BX the original random record. */
+static void
+prepare_zero_write(const emitter_t *out, int offset)
+{
+	operand_t record = mem("di"), low = mem("di"), high = mem("di");
+	operand_t top = operand(operand_byte_memory, "di");
+	record.value = 33;
+	top.value = 35;
+	low.value = 16;
+	high.value = 18;
+	file_label(out, "zwrite", 0);
+	step(out, "push", reg("cx"), no_operand);
+	step(out, "mov", reg("di"), reg("dx"));
+	/* CP/M 2.2 random I/O addresses records 0..65535. */
+	step(out, "mov", reg("al"), imm(6));
+	step(out, "cmp", top, imm(0));
+	file_branch(out, "jne", "zdone", 0);
+	step(out, "mov", reg("bx"), record);
+	step(out, "mov", reg("ax"), low);
+	step(out, "mov", reg("dx"), high);
+	step(out, "add", reg("ax"), imm(127));
+	step(out, "adc", reg("dx"), imm(0));
+	file_branch(out, "jc", "zactual", 0);
+	step(out, "mov", reg("cl"), imm(7));
+	file_label(out, "zsize", 0);
+	step(out, "shr", reg("dx"), imm(1));
+	step(out, "rcr", reg("ax"), imm(1));
+	step(out, "dec", reg("cl"), no_operand);
+	file_branch(out, "jnz", "zsize", 0);
+	step(out, "or", reg("dx"), reg("dx"));
+	file_branch(out, "jnz", "zactual", 0);
+	step(out, "cmp", reg("ax"), reg("bx"));
+	file_branch(out, "jae", "zactual", 0);
+	step(out, "mov", record, reg("ax"));
+	step(out, "push", reg("di"), no_operand);
+	file_branch(out, "call", "findbase", 0);
+	step(out, "add", reg("si"), imm(offset));
+	step(out, "mov", reg("di"), reg("si"));
+	copy_bytes(out, "zclear", 128, 1);
+	step(out, "mov", reg("dx"), reg("si"));
+	file_int(out, 26);
+	step(out, "pop", reg("di"), no_operand);
+	file_label(out, "zloop", 0);
+	step(out, "mov", reg("dx"), reg("di"));
+	file_int(out, 34);
+	step(out, "or", reg("al"), reg("al"));
+	file_branch(out, "jnz", "zrestore", 0);
+	step(out, "mov", reg("cx"), record);
+	step(out, "inc", reg("cx"), no_operand);
+	step(out, "mov", record, reg("cx"));
+	step(out, "cmp", reg("cx"), reg("bx"));
+	file_branch(out, "jb", "zloop", 0);
+	file_label(out, "zrestore", 0);
+	step(out, "mov", record, reg("bx"));
+	step(out, "push", reg("ax"), no_operand);
+	file_branch(out, "call", "findbase", 0);
+	step(out, "mov", reg("dx"), mem("si"));
+	file_int(out, 26);
+	step(out, "pop", reg("ax"), no_operand);
+	step(out, "or", reg("al"), reg("al"));
+	file_branch(out, "jnz", "zdone", 0);
+	file_label(out, "zactual", 0);
+	step(out, "mov", reg("dx"), reg("di"));
+	file_int(out, 34);
+	file_label(out, "zdone", 0);
+	step(out, "mov", reg("dx"), reg("di"));
+	step(out, "pop", reg("cx"), no_operand);
+	step(out, "ret", no_operand, no_operand);
+}
+
 static bdos_emit_t
 prepare(const emitter_t *out, const unsigned char used[256])
 {
+	int search = used[17] || used[18];
+	if (!search && !used[40]) return bdos;
+	char bytes[16];
+	int extra = search ? find_dta + 128 - 3 : 0;
+	snprintf(bytes, sizeof(bytes), "%d", extra + (used[40] ? 128 : 0));
 	operand_t initial = { .kind = operand_expression, .text = "128,0,255", .resolve = literal_name };
-	operand_t space = { .kind = operand_expression, .text = "164", .resolve = literal_name };
-	if (!used[17] && !used[18]) return bdos;
+	operand_t space = { .kind = operand_expression, .text = bytes, .resolve = literal_name };
 	file_branch(out, "jmp", "findend", 0);
 	/* CALL/POP obtains a relocatable DS offset in every output dialect. */
 	file_label(out, "findbase", 0);
@@ -391,6 +552,11 @@ prepare(const emitter_t *out, const unsigned char used[256])
 	step(out, "pop", reg("si"), no_operand);
 	step(out, "ret", no_operand, no_operand);
 
+	if (used[40]) prepare_zero_write(out, extra+3);
+	if (!search) {
+		file_label(out, "findend", 0);
+		return search_bdos;
+	}
 	file_label(out, "find", 0);
 	step(out, "push", reg("dx"), no_operand);
 	step(out, "push", reg("cx"), no_operand);
@@ -493,3 +659,157 @@ const backend_t msdos_sequential_backend = {
 	.prepare_sequential = prepare_sequential,
 	.sequential_call = sequential_call
 };
+
+/* Only DOS 1.x AH=1Bh supplies a live FAT. DOS 2+ returns the media
+ * descriptor alone. Take a fresh read-only snapshot on each invocation,
+ * restoring DS before accessing the caller's data. */
+static void
+fat12_snapshot(const emitter_t *out, int bitmap)
+{
+	operand_t space = { .kind = operand_expression, .text = "15", .resolve = literal_name };
+	operand_t message = { .kind = operand_expression, .text = "'DOS FAT12 unavailable$'", .resolve = literal_name };
+	operand_t source = mem("bx"), field = mem("di");
+	source.use_es = 1;
+	file_branch(out,"jmp","fatend",0);
+	file_label(out,"fatdpb",0);
+	emit(out,output_reserve_bytes,NULL,space,no_operand);
+	emit(out,output_line_end,NULL,no_operand,no_operand);
+	if (bitmap) {
+		file_label(out,"fatmap",0);
+		space.text = "511";
+		emit(out,output_reserve_bytes,NULL,space,no_operand);
+		emit(out,output_line_end,NULL,no_operand,no_operand);
+	}
+	file_label(out,"fatmsg",0);
+	emit(out,output_data_bytes,NULL,message,no_operand);
+	emit(out,output_line_end,NULL,no_operand,no_operand);
+	file_label(out,"faterr",0);
+	step(out,"mov",reg("dx"),operand(operand_internal_label,"fatmsg"));
+	file_int(out,9);
+	exit_program(out);
+	emit(out,output_line_end,NULL,no_operand,no_operand);
+
+	file_label(out,"fatread",0);
+	step(out,"push",reg("es"),no_operand);
+	step(out,"xor",reg("al"),reg("al"));
+	file_int(out,0x30);
+	step(out,"cmp",reg("al"),imm(2));
+	file_branch(out,"jae","faterr",0);
+	step(out,"push",reg("ds"),no_operand);
+	file_int(out,0x1b);
+	step(out,"push",reg("ds"),no_operand);
+	step(out,"pop",reg("es"),no_operand);
+	step(out,"pop",reg("ds"),no_operand);
+	step(out,"cmp",reg("cx"),imm(512));
+	file_branch(out,"jne","faterr",0);
+	step(out,"cmp",reg("dx"),imm(1));
+	file_branch(out,"jb","faterr",0);
+	step(out,"cmp",reg("dx"),imm(4084));
+	file_branch(out,"ja","faterr",0);
+	/* Reject a wrapped FAT span, including the three reserved bytes. */
+	step(out,"mov",reg("si"),reg("dx"));
+	step(out,"inc",reg("si"),no_operand);
+	step(out,"shr",reg("si"),imm(1));
+	step(out,"add",reg("si"),reg("dx"));
+	step(out,"add",reg("si"),imm(3));
+	step(out,"add",reg("si"),reg("bx"));
+	file_branch(out,"jc","faterr",0);
+	step(out,"mov",reg("si"),source);
+	step(out,"cmp",reg("si"),imm(0xfff0));
+	file_branch(out,"jb","faterr",0);
+	source.value = 1;
+	step(out,"mov",reg("si"),source);
+	step(out,"cmp",reg("si"),imm(0xffff));
+	file_branch(out,"jne","faterr",0);
+	source.value = 0;
+	/* CP/M allocation blocks are powers of two from 1 through 16 KiB.
+	 * At 512 bytes per sector the record count is four times AL. */
+	step(out,"cmp",reg("al"),imm(2));
+	file_branch(out,"jb","faterr",0);
+	step(out,"cmp",reg("al"),imm(32));
+	file_branch(out,"ja","faterr",0);
+	step(out,"mov",reg("ah"),reg("al"));
+	step(out,"shl",reg("ah"),imm(1));
+	step(out,"shl",reg("ah"),imm(1));
+	step(out,"dec",reg("ah"),no_operand);
+	step(out,"mov",reg("cl"),imm(2));
+	file_label(out,"fatlog",0);
+	step(out,"shr",reg("al"),imm(1));
+	file_branch(out,"jc","faterr",0);
+	step(out,"inc",reg("cl"),no_operand);
+	step(out,"cmp",reg("al"),imm(1));
+	file_branch(out,"jne","fatlog",0);
+	step(out,"mov",reg("di"),operand(operand_internal_label,"fatdpb"));
+	field.value = 2;
+	step(out,"mov",field,reg("cl"));
+	field.value = 3;
+	step(out,"mov",field,reg("ah"));
+	field.value = 5;
+	step(out,"mov",reg("si"),reg("dx"));
+	step(out,"dec",reg("si"),no_operand);
+	step(out,"mov",field,reg("si"));
+
+	if (bitmap) {
+		/* FAT12 packs even and odd entries into the low and high
+		 * twelve bits of each three-byte group. CP/M uses MSB first. */
+		step(out,"mov",reg("di"),operand(operand_internal_label,"fatmap"));
+		step(out,"add",reg("bx"),imm(3));
+		step(out,"mov",reg("cx"),reg("dx"));
+		step(out,"mov",reg("dx"),imm(128));
+		file_label(out,"fatpair",0);
+		for (int odd = 0; odd <= 1; ++odd) {
+			source.value = odd;
+			step(out,"mov",reg("ax"),source);
+			step(out,"and",reg("ax"),imm(odd ? 0xfff0 : 0x0fff));
+			file_branch(out,"jz","fatfree",odd);
+			step(out,"or",reg("dh"),reg("dl"));
+			file_label(out,"fatfree",odd);
+			step(out,"dec",reg("cx"),no_operand);
+			file_branch(out,"jz","fatlast",0);
+			step(out,"shr",reg("dl"),imm(1));
+		}
+		step(out,"add",reg("bx"),imm(3));
+		step(out,"or",reg("dl"),reg("dl"));
+		file_branch(out,"jnz","fatpair",0);
+		step(out,"mov",mem("di"),reg("dh"));
+		step(out,"inc",reg("di"),no_operand);
+		step(out,"mov",reg("dx"),imm(128));
+		file_branch(out,"jmp","fatpair",0);
+		file_label(out,"fatlast",0);
+		step(out,"mov",mem("di"),reg("dh"));
+	}
+	step(out,"pop",reg("es"),no_operand);
+	step(out,"ret",no_operand,no_operand);
+	file_label(out,"fatend",0);
+}
+
+static int
+fat12_bdos(const emitter_t *out, long function, unsigned long site)
+{
+	if (function != 27 && function != 31) return bdos(out,function,site);
+	file_branch(out,"call","fatread",0);
+	instruction(out,"mov",reg("bx"),operand(operand_internal_label,function == 27 ? "fatmap" : "fatdpb"));
+	return bdos_lowered;
+}
+
+static int
+fat12_search(const emitter_t *out, long function, unsigned long site)
+{
+	if (function == 27 || function == 31) return fat12_bdos(out,function,site);
+	return search_bdos(out,function,site);
+}
+
+static bdos_emit_t
+prepare_fat12(const emitter_t *out, const unsigned char used[256])
+{
+	bdos_emit_t service = prepare(out,used);
+	if (!used[27] && !used[31]) return service;
+	fat12_snapshot(out,used[27]);
+	return service == search_bdos ? fat12_search : fat12_bdos;
+}
+
+void
+msdos_enable_fat12(backend_t *target)
+{
+	target->prepare = prepare_fat12;
+}

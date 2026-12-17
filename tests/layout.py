@@ -37,6 +37,22 @@ negative equ -1
         subprocess.run(['nasm', '-f', 'bin', str(output), '-o', str(destination)], check=True)
         return destination.read_bytes()
 
+    # Native INT 20h needs two bytes. Count the final byte at FFFFh,
+    # including EQU reservations, fixed origins and alignment padding.
+    source.write_text(' org 100h\n jmp 0\n ds 65278\n end\n')
+    run()
+    assert len(binary()) == 65280
+    # A conservative upper bound alone would incorrectly reject this MOV.
+    source.write_text(' org 100h\n lda 80h\n ds 65277\n end\n')
+    assert 'verify assembled' in run()
+    assert len(binary()) == 65280
+    for body in ('n equ 65279\n jmp 0\n ds n', ' xchg\n ds 65279', ' org 0ffffh\n dw 0',
+                 ' nop\n align 256\n ds 65025'):
+        source.write_text(' org 100h\n'+body+'\n end\n')
+        output.write_text('preserve')
+        assert '65280' in run(ok=False)
+        assert output.read_text() == 'preserve'
+
     for target in ('msdos', 'cpm86'):
         source.write_text(text)
         run('--target=' + target, '--state-out=' + str(state))

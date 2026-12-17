@@ -111,13 +111,38 @@ with tempfile.TemporaryDirectory() as directory:
     # Changing only JR to JP moves the next instruction by one byte.
     run('jp 105h\njr nz,done\ndone: ret\n')
     run('jp 105h\njp nz,done\ndone: ret\n', ok=False)
+    macros = """org 100h
+say macro arg,bitno
+ local ok
+ ld e,arg
+ set bitno,e
+ jr ok
+ ld e,'?'
+ok: ld c,2
+ call 5
+ endm
+ if 1
+ rept 2
+ say 'A',1
+ endm
+ else
+ bad
+ endif
+ jp 0
+ end
+"""
+    for bad in (macros.replace('say \'A\',1','say \'A\',9'), macros.replace(' endm','',1),
+                'foo macro\n foo\n endm\n foo\n', 'rept 1\n ld a,b,c\n endm\n'):
+        run(bad,ok=False)
     for target in ('cpm86', 'msdos'):
         _, build, execute = runner(work, target)
         for flavor in ('nasm','asm86','masm3','drasm86'):
+            build('zmacro', macros, flavor, 'z80')
+            assert execute('zmacro',timeout=5).strip() == b'CC'
             build('ztest', program.replace('\n','\r\n')+'\x1aignored', flavor, 'z80')
             result = execute('ztest')
             assert b'Z80 OK' in result and b'FAILED' not in result, (target, flavor, result)
     _, build, execute = runner(work, 'cpm86')
     build('zsplit', program, 'asm86', 'z80', compact=True)
     assert b'Z80 OK' in execute('zsplit')
-print('Z80: 235 opcode encodings, diagnostics, JR layout and 9 native executions passed')
+print('Z80: 235 opcode encodings, diagnostics, JR layout and 17 native executions passed')

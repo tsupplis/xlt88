@@ -7,13 +7,48 @@ listings, cross-checked against H86. This is not exhaustive equivalence proof.
 
 | Program | XLT86 instruction bytes | xlt88 | Difference |
 | --- | ---: | ---: | ---: |
-| VTL-2 | 1626 | 1620 | -6 |
-| WASH15, XLT86 explicit port | 1672 | 1765 | +93 |
-| DISK7, XLT86 explicit port | 3440 | 3654 | +214 |
+| VTL-2 | 1626 | 1610 | -16 |
+| WASH15, XLT86 explicit port | 1672 | 1691 | +19 |
+| DISK7, XLT86 explicit port | 3440 | 3597 | +157 |
 
 Raw XLT86 DISK7 is 3429 bytes. The xlt88 measurement includes the five
 automatic ES prefixes. Reference inputs remain unchanged. The reports
 include instruction-family byte accounting, not just mnemonic counts.
+
+### Optional size optimization
+
+Same prepared ASM80 input and flat CP/M-86 ASM86 toolchain as above.
+
+| Application | Default | `--opt-size` | XLT86 | Size option minus XLT86 |
+| --- | ---: | ---: | ---: | ---: |
+| VTL-2 | 1610 | 1588 | 1626 | -38 |
+| WASH15 | 1691 | 1644 | 1672 | -28 |
+| DISK7 | 3597 | 3489 | 3440 | +49 |
+| Total | 6898 | 6721 | 6738 | -17 |
+
+The three applications save 177 instruction bytes in total. VTL-2 still
+loads 1936 bytes because of ORG padding. WASH15 loads 3584 bytes and
+DISK7 loads 4992. The separate TST8080 diagnostic uses 2075 instruction
+bytes with the option, 243 more than the patched XLT86 result. The
+[extra calls](design.md#size-optimization) require one more stack word.
+Application execution speed remains unmeasured.
+
+### Execution probes
+
+[Three loops](tests/speed.py) use identical ASM80 inputs, fresh translations
+and the same flat ASM86 build. PCE runs each image in the 8088 monitor from
+reset through checked output and termination. Values are monitor clock
+budgets rounded up to 16 ticks. Two runs agreed.
+
+| Loop | XLT86 | xlt88 default |
+| --- | ---: | ---: |
+| 1,000 word decrements | 34,512 | 34,528 |
+| 200 register copy chains with sums | 9,712 | 9,328 |
+| 200 word additions | 6,928 | 6,944 |
+
+The copy loop used 9,728 ticks before transitive copy elimination. The
+other two differences are one measurement interval. These results cover
+the emulator and test harness only.
 
 ### Flag-heavy diagnostic
 
@@ -25,7 +60,10 @@ correction. Conditional calls qualify only when their skipped path can
 discard AC. Sharing the AC correction alone left the three applications unchanged.
 
 The XLT86 output with a manual stack-segment fix uses 1832 instruction
-bytes. The remaining difference is 277 bytes (15.1%). The unmodified
+bytes. Combining adjacent byte loads and extending flag sharing bring
+xlt88 to 2094 instruction bytes and reduce its loaded span from 2240 to
+2224 bytes. The remaining difference is 262 bytes (14.3%). VTL-2,
+WASH15 and DISK7 retain the sizes above. The unmodified
 XLT86 output failed the stack test. The xlt88 diagnostic ran successfully
 on both targets with all four emitters.
 
@@ -35,11 +73,21 @@ All xlt88 builds used the same prepared ASM80 bytes and ASM86 toolchain.
 Columns show instruction bytes after each pass. The mixed-service change
 does not affect these three shared-body dispatchers.
 
-| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Words and flags | Loops and transfers | Deferred AC and flag reuse | PSW transfers | ES and word sequences | Shared transfers | Zero pairs | Shared branch AC | Total saved | Loaded span before → after |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 1699 | 1690 | 1665 | 1660 | 1642 | 1624 | 1620 | 1620 | 123 | 1936 → 1936 |
-| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 1826 | 1815 | 1806 | 1806 | 1798 | 1766 | 1765 | 1765 | 186 | 3888 → 3712 |
-| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 3836 | 3819 | 3763 | 3750 | 3733 | 3677 | 3665 | 3654 | 302 | 5456 → 5152 |
+| Program | Starting build | First pass | Shared returns | Inline data branches | Loop returns | OR/XOR fix | Words and flags | Loops and transfers | Deferred AC and flag reuse | PSW transfers | ES and word sequences | Shared transfers | Zero pairs | Shared branch AC | OS calls and exits | Shared arguments | Total saved | Loaded span before → after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| VTL-2 | 1743 | 1731 | 1731 | 1731 | 1731 | 1737 | 1699 | 1690 | 1665 | 1660 | 1642 | 1624 | 1620 | 1620 | 1610 | 1610 | 133 | 1936 → 1936 |
+| WASH15 | 1951 | 1945 | 1895 | 1854 | 1844 | 1846 | 1826 | 1815 | 1806 | 1806 | 1798 | 1766 | 1765 | 1765 | 1708 | 1691 | 260 | 3888 → 3632 |
+| DISK7 | 3956 | 3941 | 3941 | 3871 | 3856 | 3860 | 3836 | 3819 | 3763 | 3750 | 3733 | 3677 | 3665 | 3654 | 3605 | 3597 | 359 | 5456 → 5088 |
+
+Sharing fixed arguments at a separate routine entry saves another 17 bytes
+in WASH15 and six in DISK7, with no change to stack depth. The last
+column of instruction counts also includes two bytes saved in DISK7
+by removing a repeated `MOV CL,0`.
+
+Recognizing exits and flag use across native calls, together with sharing
+the service and register restores in DISK7's TYPECHR and LOUT, saves 116
+instruction bytes across these three programs. WASH15 and DISK7 load 64
+and 48 fewer bytes respectively. TST8080 stays at 2094 instruction bytes.
 
 Forward branches can enter the same auxiliary-carry correction as calls.
 Ordinary transfers still enter after the correction. A conditional branch

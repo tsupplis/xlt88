@@ -91,4 +91,42 @@ bad: db 'EXTENSION FAILED$'
         assert 'port review required' in (work/'check.asm').read_text()
         (work/'keep.asm').write_text('preserve')
         result = subprocess.run([str(exe), '--target=msdos', str(work/'check.80'), str(work/'keep.asm')], capture_output=True)
-        assert result.returncode and (work/'keep.asm').read_text() == 'preserve'
+        if 'mvi c,46' in text:
+            assert result.returncode == 0 and b'DOS free space requires DOS 2+' in result.stderr
+        else:
+            assert result.returncode and (work/'keep.asm').read_text() == 'preserve'
+
+    # emu2 reports 32767 free clusters of 32 x 512 bytes on drive A.
+    # Check all three result bytes, status in A/L and both DMA neighbours.
+    _, build, execute = runner(work, 'msdos')
+    for flavor in ('nasm', 'asm86', 'masm3', 'drasm86'):
+        for version, drive, status, data in (
+                ('1.0',0,255,(1,2,3)), ('3.3',255,255,(1,2,3)),
+                ('3.3',0,0,(128,255,63))):
+            checks = ''.join(f' lda guard+{i}\n cpi {n}\n jnz bad\n'
+                             for i,n in enumerate((55,*data,77)))
+            source = f''' org 100h
+ lxi d,guard+1
+ mvi c,26
+ call 5
+ mvi e,{drive}
+ mvi c,46
+ call 5
+ cpi {status}
+ jnz bad
+ mov a,l
+ cpi {status}
+ jnz bad
+{checks} lxi d,ok
+ mvi c,9
+ call 5
+bad: jmp 0
+guard: db 55,1,2,3,77
+ok: db 'SPACE OK$'
+ end
+'''
+            env['EMU2_DOSVER'] = version
+            build('space',source,flavor)
+            assert b'SPACE OK' in execute('space'), (version, drive, flavor)
+        env['EMU2_DOSVER'] = '1.0'
+        print(flavor,'DOS 1 fallback, invalid drive and DOS 3 free records passed')

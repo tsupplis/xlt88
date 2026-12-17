@@ -49,6 +49,7 @@ with tempfile.TemporaryDirectory() as directory:
         report += [f'Reference end of code: **{boundary[1]}h**; fixed variable origin: **0800h**.','']
     fresh, same = fresh_compare(work, source, 'asm80', 'vtl', report)
     assert execute(fresh, input=script, console=True) == execute(same, input=script, console=True)
+    assert execute('sized', input=script, console=True) == output
     compare_psw(work, report)
     report += ['## xlt88 results','', '| Target | Emitter | Result | Loaded span |', '| --- | --- | --- | ---: |']
     for target in ('cpm86','msdos'):

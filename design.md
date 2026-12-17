@@ -22,6 +22,7 @@ is immutable and may be lowered independently for both OS targets.
 | dialect/m80/mac/rmac/z80: source_read | Borrow stream/path and build owned source records. Zilog instructions retain original source widths through layout. |
 | z80emit | Lower native Z80 extensions to target events. PF carries P/V and AF carries H. The private DS bank holds IX, IY, alternate pairs, N and scratch space. |
 | comread: com_read / com_analyze | Reviewed-map decoding / draft discovery; borrowed streams, owned source records |
+| sccz80 | Match the CP/M console startup by decoded instruction boundaries and linked operands. Adapt only a reviewed image on explicit request. |
 | comhint | Bounded literal/register/stack hints; candidate discovery only, never native execution |
 | symbols/state/layout | Shared names, EQU trees, source addresses and validated state |
 | norm8080: emit_named_8080 | Borrow source/symbols; emit normalized CP/M ASM source |
@@ -39,6 +40,12 @@ file/line. statement_t still has textual opcode/operand fields. expr_t is an
 owned typed tree with symbol IDs. output_t/operand_t have typed categories,
 owned expressions and some textual register/memory spellings. Source addresses
 and generated addresses are distinct; unknown addresses stay explicit.
+
+MASM 3 can exhaust symbol memory on large Z80 listings. For the private
+P/V join, asmfmt checks the short jump, its intervening three-byte
+`AND AH,251` and the matching local definitions before emitting
+`JMP SHORT $+5`. This keeps the original encoding and saves one symbol
+per match. Long branches and different event sequences retain their labels.
 
 Initialize owned results to zero; destroy partial results on failure. Target
 construction copies borrowed events, so rendering works after source destruction.
@@ -89,6 +96,13 @@ Walking backwards, POP adds a word and PUSH consumes one. Joins must agree,
 calls must balance and each frame is limited to 32 words. PSW saves still
 read every flag. Recursion, possible writes to the return address, SP changes,
 XTHL and unresolved calls prevent this refinement.
+
+An OS exit at address zero consumes no source registers or flags. Conditional
+exits retain the condition and the requirements of the continuing path.
+Direct CP/M-86 services certified by the backend can pass flags through
+to the continuation without inspecting them. Unknown selectors remain
+conservative. Identical register pops, a full PSW restore and RET can share
+the preceding native service body, including its ES save and restore.
 
 For bound programs a forward pass unions caller register and flag requirements through
 fall-through and tail branches. Back edges propagate actual requirements
@@ -155,8 +169,15 @@ the inverse of source AC along a single fall-through path. A conditional
 jump can skip correction if AC is dead at the destination. A conditional
 return can correct only on its taken arm if AC is dead on fall-through.
 Compatible returns in one ORG region jump to a common correction and RET,
-without an extra stack write. Calls, labels and other possible entries
-require correction before the boundary. DAA can test inverted AF directly.
+without an extra stack write. Forward calls and jumps can create a shared
+correction before a routine with no fall-through. Backward transfers may
+reuse that entry. Normal entries bypass it. DAA can test inverted AF directly.
+
+Adjacent literal loads into the two halves of BC, DE or HL can become a
+word load in either byte order. This and pair copies apply to Z80 source
+when the second instruction has no independent entry. A zero load uses
+XOR only with dead flags. On 8080, adding a just-cleared BC or DE to HL
+leaves HL unchanged and clears carry. Z80 ADD retains its flag handling.
 
 The target pass distinguishes a canonical AH image (fixed bits 1/3/5)
 from one that also matches the current native flags. Word steps preserve
@@ -207,6 +228,47 @@ Do not turn reference patches into program-name translation rules.
 Use 8.3 filenames, lowercase underscore names and `_t` typedef suffixes.
 Keep ownership/interfaces explicit. Comment ABI, flags and non-obvious proofs.
 OS semantics belong in backends; assembler syntax belongs in emitters.
+
+## Size optimization
+
+The default flat pass can give a routine a second entry immediately
+before its public label. Repeated callers that load the same immediate
+or address call that entry. Other callers skip the load. A preceding
+return or unconditional jump prevents fall-through. Memory operands,
+location-dependent values and programs with fixed origins or alignment
+are excluded. This transformation keeps the original stack depth.
+
+`--opt-size` enables helper routines in flat native output. The shrink
+pass counts complete flag corrections and marked ES saves around a single
+interrupt. It shares profitable groups, including matching status tests.
+The same pass can share a repeated register load before a direct call by
+moving the load to an entry that jumps to the callee. Labels and layout
+directives break a match. Branch shortening runs after helper placement.
+
+Flat Z80 output normally expands register exchanges and word addition
+inline. With `--opt-size`, two or more eligible uses of `EXX`, `EX AF,AF'`
+or `ADD HL,rr` share a near helper per operation. The caller copies the
+addend to SI before CALL so `ADD HL,SP` uses the original SP. `NOSIZE`
+keeps affected sites inline. IX/IY additions remain inline.
+
+Allow one extra writable stack word at every helper site. Keep live data
+separate from the stack, including the space below SP. A shared direct
+load can occur after the return address is pushed. Helpers add calls
+and can move code relative to fixed origins. Check the assembly and use
+the default for programs with a borrowed stack, fixed entry offsets or
+timing constraints. `--opt-report` estimates savings before final layout.
+
+## Flat image size
+
+After optimization, xlt88 checks the flat image from 0100h through FFFFh
+on both targets. It counts instructions, generated helpers, initialized
+data, fixed reservations, alignment and ORG padding. If even the shortest
+encodings exceed 65,280 bytes, translation stops before replacing the output.
+
+Assembler choices and reservations involving relocated labels or `$` can
+leave the final size uncertain. In that case xlt88 warns and keeps the
+assembly available. Check the assembled span, including reserved storage.
+Allow separately for stack growth and any memory the program uses at runtime.
 
 ## Compact memory model
 

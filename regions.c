@@ -93,3 +93,51 @@ failure:
 	regions_destroy(plan);
 	return 0;
 }
+
+/* Bound the final flat image after expansion and shrinking. Source addresses
+ * cannot size native reservations involving labels or the location counter.
+ * A later fixed ORG re-establishes the position for any valid assembly. */
+int
+flat_fits(const symbol_table_t *symbols, const target_program_t *target, FILE *diagnostics)
+{
+	enum { origin = 0x100, limit = 0x10000 };
+	long low = origin, high = origin;
+	for (size_t i = 0; i < target->count; ++i) {
+		const output_t *event = &target->events[i];
+		const operand_t *arg = &event->operands[0];
+		long min, max;
+		switch (event->kind) {
+		case output_instruction:
+			min = target_byte_minimum(event);
+			max = target_byte_bound(event);
+			break;
+		case output_data_bytes: case output_data_words:
+			min = max = initializer_size(arg->expression, event->kind == output_data_words ? 2 : 1);
+			break;
+		case output_reserve_bytes:
+			if (!symbols_constant(symbols, arg->text, &min)) min = -1;
+			max = min;
+			break;
+		case output_alignment:
+			min = (-low) & (arg->value-1);
+			max = (-high) & (arg->value-1);
+			break;
+		case output_origin:
+			low = high = arg->value;
+			continue;
+		default:
+			continue;
+		}
+		if (min > limit-low) {
+			fprintf(diagnostics, "xlt88: flat image exceeds the %d-byte limit at 0100h%s\n",
+			    limit-origin, target->opt_size ? "" : ". Try --opt-size");
+			return 0;
+		}
+		if (min > 0) low += min;
+		high = max < 0 || max > limit-high ? limit+1 : high+max;
+	}
+	if (high > limit)
+		fprintf(diagnostics, "xlt88: verify assembled flat image fits the %d-byte limit at 0100h\n",
+		    limit-origin);
+	return 1;
+}

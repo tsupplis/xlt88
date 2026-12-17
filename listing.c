@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "listing.h"
 
 static int
@@ -10,12 +11,26 @@ parameters(const char *p, control_t *options)
 	for (++p; ; ) {
 		while (isspace((unsigned char)*p)) ++p;
 		if (*p == ']') break;
+		if (!strncasecmp(p, "CSEG", 4) || !strncasecmp(p, "DSEG", 4) ||
+		    !strncasecmp(p, "AUTO", 4)) {
+			if (!options->allow_sections) return 0;
+			int c = toupper((unsigned char)*p);
+			options->section = c == 'C' ? section_code : c == 'D' ? section_data : section_auto;
+			p += 4;
+			any = 1;
+			continue;
+		}
 		int enable = 1;
 		if (toupper((unsigned char)*p) == 'N' && toupper((unsigned char)p[1]) == 'O') {
 			enable = 0;
 			p += 2;
 		}
 		switch (toupper((unsigned char)*p++)) {
+		case 'S':
+			if (!options->allow_size || strncasecmp(p, "IZE", 3)) return 0;
+			options->no_size = !enable;
+			p += 3;
+			break;
 		case 'B': options->blocks = enable; break;
 		case 'J': options->no_short = !enable; break;
 		case 'R': options->returns = enable ? return_unused : return_auto; break;
@@ -60,9 +75,12 @@ listing_controls(source_program_t *source, control_t *plan, int directives, int 
 		if (raw && *r->text == '[') p = r->text;
 		else if (!*s->label && !*s->opcode && !strncmp(s->comment, ";[", 2))
 			p = s->comment + 1;
-		if (!p) continue;
+		if (!p) {
+			if (settings.section) r->section = settings.section;
+			continue;
+		}
 		if (!parameters(p, &settings)) {
-			source_report(diagnostics, r, "invalid translation directive (expected B, J, R, 80, 86 or NO forms)");
+			source_report(diagnostics, r, "invalid translation directive (B/J/R/80/86, SIZE with --opt-size, CSEG/DSEG/AUTO with compact non-RMAC text)");
 			free(order);
 			return 0;
 		}

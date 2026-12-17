@@ -16,6 +16,9 @@ typedef struct os_values {
  * The resolver and its context are borrowed; negative results mean unknown.
  * Failure returns zero with a NULL output. Neither input is modified. */
 int recognize_os_sets(const source_program_t *, resolve_value_t, void *, os_values_t **);
+/* Recover guarded loop candidates for targets without native dispatch.
+ * Requires bound transfers and the facts returned by recognize_os_sets. */
+void guard_saved_selectors(const source_program_t *, os_values_t *);
 /* Project a proven singleton; unknown, multiple or guarded facts return -1. */
 int recognize_os_calls(const source_program_t *, resolve_value_t, void *, long **);
 

@@ -100,10 +100,8 @@ fcb_default_plan(const source_program_t *source, const symbol_table_t *symbols,
 		if ((!strcmp(op, "lda") || !strcmp(op, "sta") || word) &&
 		    symbols_eval(symbols, stmt->first, -1, &value) &&
 		    field(value, word ? 2 : 1)) {
-			/* Direct reads of R0..R2 retain their CP/M meaning for the
-			 * native 128-byte-record FCB. Writes are still diagnosed. */
-			if (!((!strcmp(op, "lda") && value >= 0x7d && value <= 0x7f) ||
-			    (read_word && value >= 0x7d && value <= 0x7e))) return -1;
+			/* Only direct access wholly inside R0..R2 is compatible. */
+			if (value < 0x7d || value > (word ? 0x7e : 0x7f)) return -1;
 		}
 		if ((rotate_memory || symbol_equal(stmt->first, "m") || symbol_equal(stmt->second, "m")) &&
 		    field(pair_value(bytes, 2), 1)) return -1;

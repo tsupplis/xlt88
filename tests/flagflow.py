@@ -274,6 +274,31 @@ with tempfile.TemporaryDirectory() as directory:
         build('words', ' org 100h\n' + body + '\n end\n', 'nasm')
         return (work/'words.asm').read_text().lower()
 
+    service = ' sui 1\n mvi c,2\n call 5\n'
+    assert 'xor ah' not in emitted(service + ' xra a\n ret')
+    assert 'xor ah' in emitted(service + ' push psw\n ret')
+    assert 'xor ah' in emitted(' sui 1\n call 5\n xra a\n ret')
+    assert 'xor ah' not in emitted(' sui 1\n call finish\n push psw\n ret\nfinish: jmp 0')
+    assert 'xor ah' in emitted(' sui 1\n call finish\n push psw\n ret\nfinish: jz 0\n ret')
+    exit_call = ' mov d,b\n call finish\n ret\nfinish: jmp 0'
+    assert 'mov dh, ch' not in emitted(exit_call)
+    assert 'mov dh, ch' in emitted(exit_call.replace('jmp 0','jz 0\n ret'))
+    assert 'mov dh, ch' in emitted(exit_call.replace('jmp 0','mov a,d\n sta byte1\n jmp 0\nbyte1: db 0'))
+    restore_service = ' mvi c,2\n call 5\n pop h\n pop psw\n ret'
+    other = restore_service.replace('c,2', 'c,5')
+    shared = emitted(restore_service + '\n' + other)
+    assert shared.count('push es') == shared.count('pop es') == 1 and 'jmp l@spw' in shared, shared
+    for changed in (other.replace('pop h', 'pop d'), other.replace('c,5', 'c,6'),
+                    other.replace(' pop h', 'entry: pop h'), ' org 300h\n' + other):
+        assert 'jmp l@spw' not in emitted(restore_service + '\n' + changed)
+
+    for pair, reg in [('b','cx'), ('d','dx')]:
+        code = emitted(f' lxi {pair},0\n dad {pair}\n ret')
+        assert 'add bx,' not in code and 'clc' in code and f'mov {reg}, 0' in code, code
+        assert 'add bx,' in emitted(f' lxi {pair},0\nother: dad {pair}\n ret')
+    for body in (' mvi b,12h\n mvi c,34h', ' mvi c,34h\n mvi b,12h'):
+        assert 'mov cx, ' in emitted(body+'\n ret')
+        assert 'mov cx, ' not in emitted(body.replace('\n','\nentry:')+'\n ret')
     for pair, reg in [('sp','sp'), ('b','cx'), ('d','dx')]:
         code = emitted(f' lxi h,0\n dad {pair}\n ret')
         assert f'mov bx, {reg}' in code and 'clc' in code and 'lahf' not in code, code
@@ -290,6 +315,9 @@ with tempfile.TemporaryDirectory() as directory:
  pop psw
  lxi h,0
  dad d
+ stc
+ lxi b,0
+ dad b
  push psw
  pop b
  mov a,c
@@ -321,12 +349,18 @@ fail: jmp 0
     assert 'mov cx, bx' in emitted(' mov b,h\n mov c,l\n ret')
     assert 'mov cx, bx' not in emitted(' mov b,h\nother: mov c,l\n ret')
     assert 'mov cx, bx' not in emitted(' mov b,l\n mov c,h\n ret')
+    chain = ' mov b,d\n mov c,b\n mov d,c\n push b\n push d\n pop h\n pop b\n ret'
+    assert 'mov dh, cl' not in emitted(chain)
+    assert 'mov dh, cl' in emitted(chain.replace(' mov d,c', ' inr c\n mov d,c'))
+    assert 'mov dh, cl' in emitted(' jz other\n'+chain.replace(' mov d,c','other: mov d,c'))
     compare = 'compare: mov a,d\n cmp h\n rnz\n mov a,e\n cmp l\n ret'
     def comparison(use, routine=compare):
         return emitted(' call compare\n' + use + '\nclear: xra a\n jmp 0\n' + routine)
 
     assert 'cmp dx, bx' in comparison(' jc clear')
-    assert 'cmp dx, bx' not in comparison(' mov b,a')
+    # A dead copy into B is removable. An observable use of A is not.
+    assert 'cmp dx, bx' in comparison(' mov b,a')
+    assert 'cmp dx, bx' not in comparison(' mov b,a\n push b')
     assert 'cmp dx, bx' not in comparison(' jpe clear')
     low = 'compare: mov a,e\n cmp l\n rnz\n mov a,d\n cmp h\n ret'
     assert 'cmp dx, bx' not in comparison(' jc clear', low)
@@ -427,6 +461,24 @@ capture: push psw
  ret'''
     code = emitted('probe:' + ac_branches.split('probe:')[1])
     assert code.count('xor ah, 10h') == 1 and 'jmp $capture' in code, code
+    backward = ac_branches.replace(' cpi 1\n jc capture\n adi 0\n jmp capture',
+                                   ' jmp again') + '''
+again: cpi 1
+ push d
+ pop d
+ jc capture
+ adi 0
+ jmp capture'''
+    code = emitted(backward).split('$probe:')[1]
+    assert code.count('xor ah, 10h') == 1, code
+    mixed_calls = ' cpi 1\n call cap\n ret\ncap: push psw\n pop b\n ret\nback: cpi 2\n call cap\n ret'
+    calls = emitted(mixed_calls)
+    assert calls.count('call l@acall') == 2, calls
+    assert 'l@acall' not in emitted(mixed_calls.replace(' cpi 1',' adi 1'))
+    # No END directive and no fall-through instruction to inspect.
+    final_branch = mixed_calls.rsplit(' call cap', 1)[0] + ' jz cap\n'
+    build('lastjump', ' org 100h\n'+final_branch, 'nasm')
+    assert 'jz $cap' in (work/'lastjump.asm').read_text().lower()
     mixed = ' cpi 1\n jz capture\n cpi 2\n call capture\n ret\ncapture: push psw\n pop b\n ret'
     assert emitted(mixed).count('xor ah, 10h') == 1
     # A skipped branch with a live AC cannot defer the correction to capture.
@@ -517,7 +569,9 @@ second: sui 1
         return (work/'shared.asm').read_text().lower().split('$second:')[1].count('xor ah, 10h')
 
     assert repairs(shared) == 0
-    assert repairs(shared.replace('failed: xra a', 'failed: nop')) == 1
+    # Exiting does not consume flags. An actual observer still needs AC.
+    assert repairs(shared.replace('failed: xra a', 'failed: nop')) == 0
+    assert repairs(shared.replace('failed: xra a', 'failed: push psw')) == 1
     assert repairs(shared.replace('first: nop', 'first: jmp second')) == 0
     assert repairs(shared.replace('call first', 'cz first')) == 0
     assert repairs(shared.replace('jz failed', 'push psw')) == 1
@@ -722,6 +776,8 @@ join: mov b,d
             assert execute('copyzero', timeout=4).strip() == b'Y', (target, flavor)
             build('acentry', ' org 100h\n' + ac_calls + '\n end\n', flavor)
             build('acbranch', ' org 100h\n' + ac_branches + '\n end\n', flavor)
+            build('acback', ' org 100h\n' + backward + '\n end\n', flavor)
+            assert execute('acback', timeout=4).strip() == b'Y', (target, flavor)
             assert execute('acbranch', timeout=4).strip() == b'Y', (target, flavor)
             assert execute('acentry', timeout=4).strip() == b'Y', (target, flavor)
             build('zerogap', zero_gap, flavor)

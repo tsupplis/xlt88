@@ -65,6 +65,46 @@ def stub_register_ports(asm):
     return asm
 
 
+# ADD HL,SP must use the value before the shared helper's CALL.
+shared_add = """ org 100h
+ ld sp,top
+ ld hl,0
+ add hl,sp
+ ld de,top
+ or a
+ sbc hl,de
+ jp nz,fail
+ ld hl,0fffh
+ ld bc,1
+ xor a
+ add hl,bc
+ push af
+ pop de
+ ld a,e
+ and 215
+ cp 84
+ jp nz,fail
+ ld a,h
+ cp 16
+ jp nz,fail
+ add hl,hl
+ ld a,h
+ cp 32
+ jp nz,fail
+ ld de,good
+ jr show
+fail: ld de,bad
+show: ld c,9
+ call 5
+ jp 0
+good: db 'PASS$'
+bad: db 'FAIL$'
+ ds 256
+top: db 0
+ end
+"""
+
+
 def words():
     body = ''
     # Explicit S Z H P/V N C expectations, including carry and signed overflow.
@@ -218,6 +258,10 @@ with tempfile.TemporaryDirectory() as directory:
                 build(name,text,flavor,'z80')
                 result = execute(name)
                 assert b'PASS' in result and b'FAIL' not in result, (target,flavor,name,result)
+            build('zadds',shared_add,flavor,'z80',options=['--opt-size'])
+            assert b'PASS' in execute('zadds')
+            if flavor == 'nasm':
+                assert (work/'zadds.asm').read_text().count('call L@zhelp1') == 3
             build('zports',port_cases(),flavor,'z80')
             build('zregio',register_ports(),flavor,'z80')
             if flavor == 'nasm':

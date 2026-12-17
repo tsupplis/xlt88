@@ -40,6 +40,7 @@ typedef struct source_binding {
 	const char *problem;
 	int opaque_entry; /* Unknown entry outside the direct graph. */
 	int indirect_entry; /* Known destination with unknown caller requirements. */
+	int ignores_flags; /* OS service ignores flags. Exit at zero consumes no inputs. */
 } source_binding_t;
 
 typedef struct source_program {
@@ -80,6 +81,8 @@ int emit_normalized_8080(const source_program_t *, FILE *, FILE *);
 void source_destroy(source_program_t *);
 
 const char *z80_translate(statement_t *);
+typedef const char *(*statement_parser_t)(const char *, statement_t *);
+int zilog_expand(const source_program_t *, source_program_t *, statement_parser_t);
 extern const dialect_t z80_dialect;
 extern const dialect_t asm80_dialect;
 extern const dialect_t m80_dialect;

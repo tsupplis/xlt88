@@ -1,0 +1,384 @@
+# CAMPUS LIsP, Lemon Version, z88dk CP/M SCCZ80. Use --sccz80-console --opt-size.
+# Reviewed against the linker sections and a second link one page higher.
+# Keep the original CRT exit and CP/M 3 clock path as bytes. The console
+# gateway reports CP/M 2.2, so the clock routine returns at 4ce5.
+code 0100 0106
+data 0106 0134
+code 0134 0161
+data 0161 0165
+code 0165 0206
+data 0206 0224
+code 0224 0225
+data 0225 0226
+word 0226 0228
+data 0228 0229
+word 0229 022b
+data 022b 022c
+word 022c 022e
+data 022e 0230
+code 0230 0ce2
+word 0ce2 0ce4
+data 0ce4 0ce8
+word 0ce8 0cea
+data 0cea 0cee
+word 0cee 0cf0
+data 0cf0 0cf4
+word 0cf4 0cf6
+data 0cf6 0cfa
+word 0cfa 0cfc
+data 0cfc 0d00
+word 0d00 0d02
+data 0d02 0d06
+word 0d06 0d08
+data 0d08 0d0e
+code 0d0e 0e58
+word 0e58 0e5a
+data 0e5a 0e5e
+word 0e5e 0e60
+data 0e60 0e64
+word 0e64 0e66
+data 0e66 0e6a
+word 0e6a 0e6c
+data 0e6c 0e70
+word 0e70 0e72
+data 0e72 0e78
+code 0e78 100e
+word 100e 1010
+data 1010 1012
+word 1012 1014
+data 1014 1016
+word 1016 1018
+data 1018 101a
+word 101a 101c
+data 101c 1020
+code 1020 1159
+word 1159 115b
+data 115b 115f
+word 115f 1161
+data 1161 1165
+word 1165 1167
+data 1167 116b
+word 116b 116d
+data 116d 1171
+word 1171 1173
+data 1173 1177
+word 1177 1179
+data 1179 117d
+word 117d 117f
+data 117f 1183
+word 1183 1185
+data 1185 1189
+word 1189 118b
+data 118b 118f
+word 118f 1191
+data 1191 1197
+code 1197 1875
+word 1875 1877
+data 1877 1879
+word 1879 187b
+data 187b 187d
+word 187d 187f
+data 187f 1881
+word 1881 1883
+data 1883 1887
+code 1887 1aab
+word 1aab 1aad
+data 1aad 1ab1
+word 1ab1 1ab3
+data 1ab3 1ab7
+word 1ab7 1ab9
+data 1ab9 1abd
+word 1abd 1abf
+data 1abf 1ac3
+word 1ac3 1ac5
+data 1ac5 1ac9
+word 1ac9 1acb
+data 1acb 1acf
+word 1acf 1ad1
+data 1ad1 1ad5
+word 1ad5 1ad7
+data 1ad7 1adb
+word 1adb 1add
+data 1add 1ae1
+word 1ae1 1ae3
+data 1ae3 1ae7
+word 1ae7 1ae9
+data 1ae9 1aed
+word 1aed 1aef
+data 1aef 1af3
+word 1af3 1af5
+data 1af5 1afb
+code 1afb 1bde
+word 1bde 1be0
+data 1be0 1be4
+word 1be4 1be6
+data 1be6 1bea
+word 1bea 1bec
+data 1bec 1bf0
+word 1bf0 1bf2
+data 1bf2 1bf6
+word 1bf6 1bf8
+data 1bf8 1bfc
+word 1bfc 1bfe
+data 1bfe 1c02
+word 1c02 1c04
+data 1c04 1c08
+word 1c08 1c0a
+data 1c0a 1c0e
+word 1c0e 1c10
+data 1c10 1c14
+word 1c14 1c16
+data 1c16 1c1a
+word 1c1a 1c1c
+data 1c1c 1c20
+word 1c20 1c22
+data 1c22 1c26
+word 1c26 1c28
+data 1c28 1c2c
+word 1c2c 1c2e
+data 1c2e 1c32
+word 1c32 1c34
+data 1c34 1c38
+word 1c38 1c3a
+data 1c3a 1c3e
+word 1c3e 1c40
+data 1c40 1c44
+word 1c44 1c46
+data 1c46 1c4a
+word 1c4a 1c4c
+data 1c4c 1c50
+word 1c50 1c52
+data 1c52 1c56
+word 1c56 1c58
+data 1c58 1c5c
+word 1c5c 1c5e
+data 1c5e 1c62
+word 1c62 1c64
+data 1c64 1c68
+word 1c68 1c6a
+data 1c6a 1c6e
+word 1c6e 1c70
+data 1c70 1c74
+word 1c74 1c76
+data 1c76 1c7a
+word 1c7a 1c7c
+data 1c7c 1c80
+word 1c80 1c82
+data 1c82 1c86
+word 1c86 1c88
+data 1c88 1c8c
+word 1c8c 1c8e
+data 1c8e 1c92
+word 1c92 1c94
+data 1c94 1c98
+word 1c98 1c9a
+data 1c9a 1c9e
+word 1c9e 1ca0
+data 1ca0 1ca4
+word 1ca4 1ca6
+data 1ca6 1caa
+word 1caa 1cac
+data 1cac 1cb0
+word 1cb0 1cb2
+data 1cb2 1cb8
+code 1cb8 3996
+word 3996 3998
+data 3998 399a
+word 399a 399c
+data 399c 39a0
+code 39a0 3c05
+word 3c05 3c07
+data 3c07 3c0b
+code 3c0b 4ab3
+data 4ab3 4cd9
+code 4cd9 4ce6
+data 4ce6 4e00
+word 4e00 4e02
+data 4e02 4e05
+word 4e05 4e07
+data 4e07 4e0a
+word 4e0a 4e0c
+data 4e0c 4e0f
+word 4e0f 4e11
+data 4e11 4e14
+word 4e14 4e16
+data 4e16 4e19
+word 4e19 4e1b
+data 4e1b 4e1e
+word 4e1e 4e20
+data 4e20 4e23
+word 4e23 4e25
+data 4e25 4e28
+word 4e28 4e2a
+data 4e2a 4e2d
+word 4e2d 4e2f
+data 4e2f 4e32
+word 4e32 4e34
+data 4e34 4e37
+word 4e37 4e39
+data 4e39 4e3c
+word 4e3c 4e3e
+data 4e3e 4e41
+word 4e41 4e43
+data 4e43 4e46
+word 4e46 4e48
+data 4e48 4e4b
+word 4e4b 4e4d
+data 4e4d 4e50
+word 4e50 4e52
+data 4e52 4e55
+word 4e55 4e57
+data 4e57 4e5a
+word 4e5a 4e5c
+data 4e5c 4e5f
+word 4e5f 4e61
+data 4e61 4e64
+word 4e64 4e66
+data 4e66 4e69
+word 4e69 4e6b
+data 4e6b 4e6e
+word 4e6e 4e70
+data 4e70 4e73
+word 4e73 4e75
+data 4e75 4e78
+word 4e78 4e7a
+data 4e7a 4e7d
+word 4e7d 4e7f
+data 4e7f 4e82
+word 4e82 4e84
+data 4e84 4e87
+word 4e87 4e89
+data 4e89 4e8c
+word 4e8c 4e8e
+data 4e8e 4e91
+word 4e91 4e93
+data 4e93 4e96
+word 4e96 4e98
+data 4e98 4e9b
+word 4e9b 4e9d
+data 4e9d 4ea0
+word 4ea0 4ea2
+data 4ea2 4ea5
+word 4ea5 4ea7
+data 4ea7 4eaa
+word 4eaa 4eac
+data 4eac 4eaf
+word 4eaf 4eb1
+data 4eb1 4eb4
+word 4eb4 4eb6
+data 4eb6 4eb9
+word 4eb9 4ebb
+data 4ebb 4ebe
+word 4ebe 4ec0
+data 4ec0 4ec3
+word 4ec3 4ec5
+data 4ec5 4ec8
+word 4ec8 4eca
+data 4eca 4ecd
+word 4ecd 4ecf
+data 4ecf 4ed2
+word 4ed2 4ed4
+data 4ed4 4ed7
+word 4ed7 4ed9
+data 4ed9 4edc
+word 4edc 4ede
+data 4ede 4ee1
+word 4ee1 4ee3
+data 4ee3 4eeb
+word 4eeb 4eff
+data 4eff 7f6e
+ptr 0184
+ptr 0191
+ptr 01a8
+ptr 01ae
+ptr 01eb
+ptr 0231
+ptr 0237
+ptr 023d
+ptr 0242
+ptr 0247
+ptr 057e
+ptr 058a
+ptr 0598
+ptr 05aa
+ptr 05c8
+ptr 05db
+ptr 061e
+ptr 0635
+ptr 065c
+ptr 067a
+ptr 0691
+ptr 06a6
+ptr 06ae
+ptr 06d1
+ptr 0730
+ptr 094c
+ptr 096e
+ptr 0d11
+ptr 0d1e
+ptr 0d3e
+ptr 0d60
+ptr 0d64
+ptr 0d7c
+ptr 0d89
+ptr 0d96
+ptr 0dd8
+ptr 0e15
+ptr 0e2c
+ptr 0e93
+ptr 0fd4
+ptr 0ff1
+ptr 124f
+ptr 1267
+ptr 12f5
+ptr 1d73
+ptr 1da6
+ptr 1f4c
+ptr 277b
+ptr 283a
+ptr 284f
+ptr 2868
+ptr 290f
+ptr 2986
+ptr 2999
+ptr 29d7
+ptr 29fc
+ptr 2a46
+ptr 2ab8
+ptr 2ad2
+ptr 2aee
+ptr 2b04
+ptr 2b23
+ptr 2b3d
+ptr 2b7a
+ptr 2bb0
+ptr 2be7
+ptr 2c2e
+ptr 2c6b
+ptr 2c7e
+ptr 2c99
+ptr 2cf9
+ptr 2d21
+ptr 2d8c
+ptr 2e27
+ptr 2e3f
+ptr 2e8e
+ptr 2e96
+ptr 2ea2
+ptr 2eb6
+ptr 2eca
+ptr 2ef1
+ptr 2f21
+ptr 2f3f
+ptr 3095
+ptr 30ae
+ptr 3125
+ptr 3150
+ptr 3822
+ptr 390b
+ptr 3929
+ptr 4531
+ptr 464a
+ptr 4704
+ptr 477a
+ptr 477e

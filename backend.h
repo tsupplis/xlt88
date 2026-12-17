@@ -9,7 +9,9 @@ typedef enum bdos_result {
 	bdos_lowered = 1,
 	bdos_far_result = 2,
 	bdos_buffered_result = 3,
-	bdos_name_result = 4
+	bdos_name_result = 4,
+	bdos_single_user = 5,
+	bdos_space_result = 6
 } bdos_result_t;
 
 /* Hooks borrow the output builder. They emit typed events, not assembly text. */
@@ -30,7 +32,8 @@ typedef struct backend {
 	void (*native_bdos)(const emitter_t *);
 	/* Optional common lowering for a complete candidate set. With NULL out,
 	 * only test eligibility; otherwise emit the same body for every selector.
-	 * The caller retains guards/fallback. The hook must preserve the selector
+	 * The caller retains guards/fallback. Eligible services must ignore
+	 * incoming arithmetic flags. The hook must preserve the selector
 	 * and provide the same results/diagnostics as each individual lowering. */
 	int (*shared_bdos)(const emitter_t *, const unsigned char *, size_t count);
 	/* True for selectors returning an address in ES:BX through a direct call. */
@@ -51,6 +54,8 @@ typedef struct backend {
 	int (*split_service)(const emitter_t *, long function, unsigned long site, int data);
 } backend_t;
 
+/* Select the reviewed DOS 1.x allocation adapter on a caller-owned copy. */
+void msdos_enable_fat12(backend_t *);
 extern const backend_t msdos_backend;
 extern const backend_t msdos_sequential_backend;
 extern const backend_t cpm86_backend;

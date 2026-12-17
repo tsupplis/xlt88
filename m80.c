@@ -21,6 +21,7 @@ typedef struct m80_context {
 	source_program_t *output;
 	int (*raw_read)(FILE *, source_program_t *);
 	macro_mode_t mode;
+	statement_parser_t zilog;
 	macro_t *macros;
 	unsigned macro_depth, exit_depth, radix;
 	size_t expansions;
@@ -324,6 +325,7 @@ repeat_run(m80_context_t *ctx, const source_program_t *raw, size_t first, size_t
 		} else error = "IRP requires an angle-bracketed list";
 	}
 	if (!error) error = macro_block(&block, raw, first, last, path);
+	if (block) block->parse = ctx->zilog;
 	if (error) append(ctx, record, path, error, 0);
 	else for (i = 0; i < count && !ctx->failed && !ctx->oom && !ctx->ended; ++i) {
 		const char *value = "";
@@ -352,7 +354,7 @@ process_records(m80_context_t *ctx, const source_program_t *raw, const char *pat
 		    !strcmp(parsed.problem, "M80 relocation/module directives are not implemented"))
 			parsed.problem = rmac_statement(parsed.text, &parsed.statement);
 		/* A known macro in column one is an operation, not a label. */
-		if (macro_find(ctx->macros, parsed.statement.label)) {
+		if (!ctx->zilog && macro_find(ctx->macros, parsed.statement.label)) {
 			const char *token = parsed.text;
 			while (*token && *token != ':' && *token != ' ' && *token != '\t') ++token;
 			if (*token != ':') parsed.problem = m80_statement(parsed.text, &parsed.statement, 1);
@@ -438,14 +440,17 @@ process_records(m80_context_t *ctx, const source_program_t *raw, const char *pat
 				if (end->problem || end->statement.label[0] || end->statement.first[0] || end->statement.second[0])
 					error = "invalid ENDM";
 			}
-			if (!error && active && !strcmp(op, "macro")) error = macro_define(&ctx->macros, raw, i, last, origin);
+			if (!error && active && !strcmp(op, "macro")) {
+				error = macro_define(&ctx->macros, raw, i, last, origin);
+				if (!error) ctx->macros->parse = ctx->zilog;
+			}
 			if (!error && active && strcmp(op, "macro")) repeat_run(ctx, raw, i, last, record, origin, depth);
 			append(ctx, record, origin, error, !error);
 			i = last;
 			continue;
 		}
 		if (!active) continue;
-		if (!strcmp(op, ".radix")) {
+		if (!ctx->zilog && !strcmp(op, ".radix")) {
 			long radix;
 			unsigned previous = ctx->radix;
 			int valid;
@@ -456,7 +461,7 @@ process_records(m80_context_t *ctx, const source_program_t *raw, const char *pat
 			append(ctx, record, origin, valid ? NULL : ".RADIX requires a known decimal expression from 2 to 16", valid);
 			continue;
 		}
-		if (!strcmp(op, "set")) {
+		if (!ctx->zilog && !strcmp(op, "set")) {
 			const char *error = record->problem ? record->problem :
 			    (ctx->mode != macro_m80) ? set_symbolic(ctx, &parsed.statement) : set_value(ctx, stmt);
 			append(ctx, record, origin, error, !error && ctx->mode == macro_m80);
@@ -492,8 +497,8 @@ process_records(m80_context_t *ctx, const source_program_t *raw, const char *pat
 			}
 		}
 		if (record->problem) { append(ctx, record, origin, record->problem, 0); break; }
-		if (!strcmp(op, "include") || !strcmp(op, ".include") ||
-		    ((ctx->mode != macro_m80) && !strcmp(op, "maclib"))) {
+		if (!ctx->zilog && (!strcmp(op, "include") || !strcmp(op, ".include") ||
+		    ((ctx->mode != macro_m80) && !strcmp(op, "maclib")))) {
 			char *included = NULL;
 			char library[256];
 			const char *filename = stmt->first;
@@ -545,7 +550,7 @@ process_records(m80_context_t *ctx, const source_program_t *raw, const char *pat
 			append(ctx, record, origin, NULL, 0);
 			continue;
 		}
-		if (!freeze_statement(ctx, &parsed.statement)) {
+		if (!ctx->zilog && !freeze_statement(ctx, &parsed.statement)) {
 			append(ctx, record, origin, "invalid numeric literal or normalized operand exceeds size limit", 0); break;
 		}
 		if (!define(ctx, stmt)) break;
@@ -580,6 +585,21 @@ process(m80_context_t *ctx, FILE *input, const char *path, unsigned depth)
 	if (!ctx->failed) process_records(ctx, &raw, path, depth);
 	source_destroy(&raw);
 	return !ctx->failed && !ctx->oom;
+}
+
+int
+zilog_expand(const source_program_t *raw, source_program_t *program, statement_parser_t parse)
+{
+	m80_context_t ctx = { .output = program, .radix = 10, .mode = macro_m80, .zilog = parse };
+	for (size_t i = 0; i < raw->count; ++i)
+		if (macro_reserved(raw->records[i].text)) {
+			append(&ctx, &raw->records[i], NULL, "__m80_ is reserved for generated macro locals", 0);
+			break;
+		}
+	if (!ctx.failed) process_records(&ctx, raw, NULL, 0);
+	free(ctx.symbols);
+	macro_destroy(ctx.macros);
+	return !ctx.oom;
 }
 
 int

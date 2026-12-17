@@ -214,8 +214,8 @@ symbols_write(const symbol_table_t *table, FILE *out)
 	return !ferror(out);
 }
 
-int
-symbols_read(symbol_table_t *table, FILE *input, FILE *diagnostics)
+static int
+read_names(symbol_table_t *table, FILE *input, FILE *diagnostics, int rebind)
 {
 	static const char *const root_names[] = {"schema_version", "source_fingerprint", "symbols"};
 	static const char *const entry_names[] = {"id", "original_name", "preferred_name", "kind", "definition", "equ_expression", "equ_value", "source_address", "generated_address"};
@@ -225,8 +225,10 @@ symbols_read(symbol_table_t *table, FILE *input, FILE *diagnostics)
 	char fingerprint[32];
 	symbol_table_t candidate = *table;
 	int result = 0, legacy;
+	unsigned char *used = NULL;
 	candidate.items = calloc(table->count ? table->count : 1, sizeof(*table->items));
 	if (!candidate.items) return 0;
+	if (rebind && !(used = calloc(table->count ? table->count : 1, 1))) goto done;
 	memcpy(candidate.items, table->items, table->count * sizeof(*table->items));
 	advance(&reader);
 	parse_value(&reader, 0);
@@ -236,22 +238,38 @@ symbols_read(symbol_table_t *table, FILE *input, FILE *diagnostics)
 	    !fields(tokens, 0, root_names, 3, root)) goto invalid;
 	snprintf(fingerprint, sizeof(fingerprint), "%016" PRIx64, table->fingerprint);
 	legacy = matches(&tokens[root[0]], '0', "1");
-	if ((!legacy && !matches(&tokens[root[0]], '0', "2")) ||
-	    !matches(&tokens[root[1]], '"', fingerprint) || tokens[root[2]].kind != '[') goto invalid;
+	const json_token_t *hash = &tokens[root[1]];
+	if ((!legacy && !matches(&tokens[root[0]], '0', "2")) || tokens[root[2]].kind != '[') goto invalid;
+	if (rebind) {
+		if (legacy || hash->kind != '"' || strlen(hash->text) != 16 ||
+		    strspn(hash->text, "0123456789abcdef") != 16) goto invalid;
+	} else if (!matches(hash, '"', fingerprint)) goto invalid;
 	for (i = root[2] + 1; i < tokens[root[2]].next; i = tokens[i].next) {
 		symbol_t *item;
 		char number[32];
 		long value;
 		int known;
 		if (seen >= table->count || !fields(tokens, i, entry_names, 9, entry)) goto invalid;
-		item = &candidate.items[seen++];
-		snprintf(number, sizeof(number), "%zu", item->id);
+		size_t index = seen++;
+		if (rebind) {
+			const symbol_t *match = symbol_find(table, tokens[entry[1]].text);
+			if (!match || used[match->id-1]) goto invalid;
+			index = match->id-1;
+			used[index] = 1;
+		}
+		item = &candidate.items[index];
+		/* Expansion serial numbers may now identify different locals. */
+		if (rebind && (!strncmp(item->name, "__m80_", 6) ||
+		    !strncmp(item->name, "__mac_set_", 10)) &&
+		    strcmp(item->name, tokens[entry[2]].text)) goto invalid;
+		snprintf(number, sizeof(number), "%zu", seen);
 		if (!matches(&tokens[entry[0]], '0', number) ||
 		    !matches(&tokens[entry[1]], '"', item->name) || tokens[entry[2]].kind != '"' ||
 		    !matches(&tokens[entry[3]], '"', item->is_equ ? "equ" : "label")) goto invalid;
 		snprintf(number, sizeof(number), "%lu", item->line);
-		if (!matches(&tokens[entry[4]], '0', number) ||
-		    !matches(&tokens[entry[5]], item->is_equ ? '"' : 'n', item->is_equ ? item->value : "")) goto invalid;
+		if (rebind ? tokens[entry[4]].kind != '0' || symbol_number(tokens[entry[4]].text) <= 0 :
+		    !matches(&tokens[entry[4]], '0', number)) goto invalid;
+		if (!matches(&tokens[entry[5]], item->is_equ ? '"' : 'n', item->is_equ ? item->value : "")) goto invalid;
 		value = 0;
 		if (legacy) {
 			value = item->is_equ ? symbol_value(table, item->name) : -1;
@@ -262,17 +280,86 @@ symbols_read(symbol_table_t *table, FILE *input, FILE *diagnostics)
 		    tokens[entry[8]].kind != 'n') goto invalid;
 		snprintf(number, sizeof(number), "%ld", item->source_address);
 		known = !legacy && item->source_address >= 0;
-		if (!matches(&tokens[entry[7]], known ? '0' : 'n', known ? number : "")) goto invalid;
+		if (rebind && known) {
+			long address = symbol_number(tokens[entry[7]].text);
+			if (tokens[entry[7]].kind != '0' || address < 0 || address > 65535) goto invalid;
+		} else if (!matches(&tokens[entry[7]], known ? '0' : 'n', known ? number : "")) goto invalid;
 		strcpy(item->preferred, tokens[entry[2]].text);
 	}
-	if (seen != table->count || !symbols_validate(&candidate, diagnostics)) goto invalid;
+	if ((rebind ? !seen : seen != table->count) || !symbols_validate(&candidate, diagnostics)) goto invalid;
 	memcpy(table->items, candidate.items, table->count * sizeof(*table->items));
 	result = 1;
 	goto done;
 invalid:
 	fputs("xlt88: invalid or stale symbol state; only preferred_name may be edited\n", diagnostics);
 done:
+	free(used);
 	free(reader.tokens);
 	free(candidate.items);
 	return result;
+}
+
+int
+symbols_read(symbol_table_t *table, FILE *input, FILE *diagnostics)
+{
+	return read_names(table, input, diagnostics, 0);
+}
+
+int
+symbols_rebind(symbol_table_t *table, FILE *input, FILE *diagnostics)
+{
+	return read_names(table, input, diagnostics, 1);
+}
+
+/* CP/M symbol listings can contain several address/name pairs per row.
+ * Bind only unique, existing source labels. A name cannot create code. */
+int
+symbols_map(symbol_table_t *table, FILE *input, FILE *diagnostics)
+{
+	int ch, ok = 0, any = 0;
+	symbol_table_t candidate = *table;
+	candidate.items = calloc(table->count ? table->count : 1, sizeof(*table->items));
+	unsigned char *used = calloc(table->count ? table->count : 1, 1);
+	if (!used || !candidate.items) goto done;
+	memcpy(candidate.items, table->items, table->count * sizeof(*table->items));
+	for (;;) {
+		do ch = fgetc(input); while (isspace(ch));
+		if (ch == EOF || ch == 26) break;
+		int address = 0;
+		for (int i = 0; i < 4; ++i) {
+			int digit = hex_digit(ch);
+			if (digit < 0) goto done;
+			address = address*16 + digit;
+			ch = fgetc(input);
+		}
+		if (!isspace(ch)) goto done;
+		while (isspace(ch)) ch = fgetc(input);
+		symbol_t *item = NULL;
+		for (size_t i = 0; i < table->count; ++i) {
+			const symbol_t *s = &table->items[i];
+			if (s->is_equ || s->source_address != address) continue;
+			if (item || used[i]) goto done;
+			item = &candidate.items[i];
+			used[i] = 1;
+		}
+		if (!item) goto done;
+		size_t n = 0;
+		while (ch != EOF && ch != 26 && !isspace(ch)) {
+			if (!ch || n+1 >= sizeof(item->preferred)) goto done;
+			item->preferred[n++] = (char)ch;
+			ch = fgetc(input);
+		}
+		if (!n) goto done;
+		item->preferred[n] = 0;
+		any = 1;
+		if (ch == EOF || ch == 26) break;
+	}
+	if (!any || ferror(input) || !symbols_validate(&candidate, diagnostics)) goto done;
+	memcpy(table->items, candidate.items, table->count * sizeof(*table->items));
+	ok = 1;
+done:
+	if (!ok) fputs("xlt88: expected hexadecimal address and name for each unique source label\n", diagnostics);
+	free(used);
+	free(candidate.items);
+	return ok;
 }

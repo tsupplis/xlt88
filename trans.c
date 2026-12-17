@@ -40,6 +40,7 @@ typedef struct translation {
 	const source_record_t *record;
 	int errors;
 	int z80; /* Native extensions require Z80 flag semantics throughout. */
+	unsigned zhelpers[z80_helper_count];
 	int label_number;
 	int origin_seen;
 	long target_origin;
@@ -60,10 +61,12 @@ typedef struct translation {
 	int noncarry_dead;
 	int inverted_ac; /* Native AF is the complement of source AC. */
 	unsigned long ac_return; /* Shared repair and RET in this origin. */
-	unsigned char *ac_entries; /* Forward transfers entering before a shared AC repair. */
+	unsigned char *ac_entries; /* Alternate entries for transfers with inverted AC. */
 	size_t last_origin;
 	unsigned long service_return;
 	unsigned char return_selector;
+	size_t service_psw[5]; /* CALL 5 and up to four following POPs. */
+	unsigned char psw_selector;
 	size_t psw_return[4]; /* First full PSW return, indexed by preceding pair pops remaining. */
 } translation_t;
 
@@ -182,7 +185,7 @@ static int zero_pair(translation_t *ctx);
 static void
 lxi(translation_t *ctx)
 {
-	if (!ctx->z80 && !ctx->exchange_end && symbol_number(ctx->statement.second) == 0 &&
+	if (!ctx->exchange_end && symbol_number(ctx->statement.second) == 0 &&
 	    !equal_name(ctx->statement.first, "sp") && zero_pair(ctx)) return;
 	if (equal_name(ctx->statement.first, "h")) {
 		load_hl(ctx, expr(ctx, ctx->statement.second));
@@ -233,10 +236,9 @@ inr(translation_t *ctx)
 /* Collect a single-entry window. Even a numeric target with no user
  * label must keep its own instruction. Comments still emit on their lines. */
 static size_t
-window(const translation_t *ctx, const statement_t **items, size_t *lines, size_t count)
+entry_window(const translation_t *ctx, const statement_t **items, size_t *lines, size_t count)
 {
 	size_t n = 0;
-	if (ctx->z80) return 0;
 	for (size_t i = ctx->source_line - 1; i < ctx->source->count && n < count; ++i) {
 		const source_record_t *r = &ctx->source->records[i];
 		const source_binding_t *b = &ctx->source->bindings[i];
@@ -256,6 +258,13 @@ window(const translation_t *ctx, const statement_t **items, size_t *lines, size_
 	return n;
 }
 
+/* Only register transfers opt into windows across Z80 source. */
+static size_t
+window(const translation_t *ctx, const statement_t **items, size_t *lines, size_t count)
+{
+	return ctx->z80 ? 0 : entry_window(ctx, items, lines, count);
+}
+
 static int
 byte_op(const statement_t *s, const char *op, const char *first, const char *second)
 {
@@ -269,21 +278,27 @@ zero_pair(translation_t *ctx)
 {
 	const statement_t *s[2];
 	size_t line[2];
-	if (equal_name(ctx->statement.first, "h") && window(ctx, s, line, 2) == 2) {
+	if (window(ctx, s, line, 2) == 2) {
+		int hl = equal_name(ctx->statement.first, "h");
 		if (!strcmp(s[1]->opcode, "dad") && !equal_name(s[1]->first, "h") &&
+		    (hl || equal_name(ctx->statement.first, s[1]->first)) &&
 		    line[1] + 1 != ctx->limit_step) {
 			unsigned flags = ctx->live_after[line[1]] & flag_all;
-			instruction(ctx->out, "mov", reg("bx"), register_operand(s[1]->first, 1));
-			if (flags & flag_carry) {
+			operand_t src = register_operand(s[1]->first, 1);
+			int clear = !hl && !(flags & ~flag_carry);
+			if (hl) instruction(ctx->out, "mov", reg("bx"), src);
+			else if (clear) instruction(ctx->out, "xor", src, src);
+			else instruction(ctx->out, "mov", src, expr(ctx, ctx->statement.second));
+			if (!clear && (flags & flag_carry)) {
 				emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
 				instruction(ctx->out, "clc", no_operand, no_operand);
 			}
-			note(ctx, "zero-add", 1, 3 + ((flags & ~flag_carry) ? 6 : 0) -
-			    !!(flags & flag_carry), "zero plus a word copies it without carry");
+			note(ctx, "zero-add", 1, 2 + hl + ((flags & ~flag_carry) ? 6 : 0) -
+			    (!clear && (flags & flag_carry)), "addition of zero clears carry and preserves the other word");
 			ctx->consumed = line[1] - line[0];
 			return 1;
 		}
-		if (byte_op(s[1], "xchg", "", "")) return 0;
+		if (hl && byte_op(s[1], "xchg", "", "")) return 0;
 	}
 	if (ctx->live & flag_all) return 0;
 	operand_t pair = register_operand(ctx->statement.first, 1);
@@ -373,15 +388,18 @@ repair_ac(translation_t *ctx, int restore)
 static int
 ac_entry(const translation_t *ctx, size_t i, long target)
 {
-	if (target <= (long)i || i < ctx->last_origin || ctx->regions_sorted ||
+	if (target < 0 || i < ctx->last_origin || ctx->regions_sorted ||
 	    ctx->source->bindings[target].code_alignment) return 0;
 	/* A conditional transfer skips the repair on fall-through. For a
 	 * jump, live_after also includes the taken edge, so inspect only
 	 * the continuation. A call must account for its return as well. */
 	const char *op = ctx->statement.opcode;
 	if (*op == 'j') {
-		if (strcmp(op, "jmp") && (ctx->live_before[i+1] & flag_auxiliary)) return 0;
+		if (strcmp(op, "jmp") && (i + 1 >= ctx->source->count ||
+		    (ctx->live_before[i+1] & flag_auxiliary))) return 0;
 	} else if (strcmp(op, "call") && (ctx->live_after[i] & flag_auxiliary)) return 0;
+	/* A backward transfer can reuse an emitted entry, never create one. */
+	if ((size_t)target <= i) return ctx->ac_entries[target];
 	for (size_t j = (size_t)target; j > i; ) {
 		const statement_t *s = &ctx->source->records[--j].statement;
 		if (*s->opcode) return !strcmp(s->opcode, "ret") || !strcmp(s->opcode, "jmp") ||
@@ -406,13 +424,14 @@ advance_ac(translation_t *ctx, size_t i)
 		if (!*op || !strcmp(op, "nop") || !strcmp(op, "mov") || !strcmp(op, "mvi") ||
 		    !strcmp(op, "lda") || !strcmp(op, "sta") || !strcmp(op, "cmc") ||
 		    !strcmp(op, "stc") || !strcmp(op, "daa") || !strcmp(op, "ret") ||
-		    byte_op(s, "push", "psw", "")) return;
+		    !strcmp(op, "push") || (!strcmp(op, "pop") && !equal_name(s->first, "psw")) ||
+		    (!strcmp(op, "lxi") && !equal_name(s->first, "sp"))) return;
 		if (*op == 'j' && strcmp(op, "jmp") && b->target >= 0 &&
 		    !(ctx->live_before[b->target] & flag_auxiliary)) {
 			note(ctx, "defer-ac", 1, 0, "taken branch discards AC");
 			return;
 		}
-		if (flow_transfer(s) && ac_entry(ctx, i, b->target)) {
+		if ((*op == 'c' || *op == 'j') && flow_transfer(s) && ac_entry(ctx, i, b->target)) {
 			int shared = ctx->ac_entries[b->target];
 			note(ctx, *op == 'j' ? "share-ac-jump" : "share-ac-call", 1, shared ? 5 : 0,
 			    shared ? "reuse the target's AC repair" : "place AC repair before the normal entry");
@@ -503,10 +522,31 @@ byte_loop(translation_t *ctx)
 	return 1;
 }
 
+static const char *const *pair_for(const char *name, int high);
+
 static void
 mvi(translation_t *ctx)
 {
 	if (!ctx->z80 && byte_loop(ctx)) return;
+	const statement_t *s[2];
+	size_t line[2];
+	long a = symbol_number(ctx->statement.second);
+	if (a >= 0 && a <= 255 && entry_window(ctx, s, line, 2) == 2 &&
+	    !strcmp(s[1]->opcode, "mvi")) {
+		long b = symbol_number(s[1]->second);
+		for (int high = 0; high < 2; ++high) {
+			const char *const *pair = pair_for(s[0]->first, high);
+			if (!pair || !equal_name(pair[1-high], s[1]->first) || b < 0 || b > 255) continue;
+			operand_t dst = register_operand(pair[1], 1);
+			long word = high ? a*256+b : b*256+a;
+			int clear = !word && !(ctx->live_after[line[1]] & flag_all);
+			if (clear) instruction(ctx->out, "xor", dst, dst);
+			else instruction(ctx->out, "mov", dst, value(operand_immediate, word));
+			note(ctx, "pair-load", 1, 1 + clear, "combine two byte literals into one word");
+			ctx->consumed = line[1] - line[0];
+			return;
+		}
+	}
 	instruction(ctx->out, "mov", register_operand(ctx->statement.first, 0), expr(ctx, ctx->statement.second));
 }
 
@@ -849,7 +889,7 @@ mov_sequence(translation_t *ctx)
 {
 	const statement_t *s[6];
 	size_t line[6];
-	size_t n = window(ctx, s, line, 6);
+	size_t n = ctx->z80 ? entry_window(ctx, s, line, 2) : window(ctx, s, line, 6);
 	if (n < 2) return 0;
 	if (!equal_name(s[0]->first, "a")) {
 		for (int k = 0; k < 2; ++k) {
@@ -863,6 +903,7 @@ mov_sequence(translation_t *ctx)
 		}
 		return 0;
 	}
+	if (ctx->z80) return 0;
 	if (n == 6 && compare_pair(ctx, s, ctx->live_after[line[5]])) {
 		ctx->consumed = line[4] - line[0]; /* Leave the common RET. */
 		return 1;
@@ -1380,6 +1421,12 @@ native_service(translation_t *ctx, long function)
 		fprintf(ctx->diagnostics, "xlt88:%lu: BDOS function %ld needs a native port for %s\n",
 		    ctx->source_line, function, ctx->target->name);
 		diagnose(ctx, "cannot translate BDOS transfer: ", ctx->statement.first);
+	} else if (result == bdos_space_result) {
+		source_report(ctx->diagnostics, ctx->record,
+		    "DOS free space requires DOS 2+ and a 24-bit record count. On failure A=L=FFh and DMA is unchanged");
+	} else if (result == bdos_single_user) {
+		source_report(ctx->diagnostics, ctx->record,
+		    "DOS supports only user 0; selecting another user reports an error and exits");
 	} else if (result == bdos_name_result) {
 		source_report(ctx->diagnostics, ctx->record,
 		    "DOS directory search returns a name and first-extent count in DMA slot 0, without further extents or allocation metadata");
@@ -1488,6 +1535,8 @@ service_dispatch(translation_t *ctx)
 	emit(ctx->out, output_internal_definition, "svc", value(operand_immediate, done), no_operand);
 }
 
+static int carry_only(unsigned);
+
 /* A direct JMP 5 already returns to the caller after the native service.
  * The backend must certify both selectors together before we reuse the
  * first body, including its segment preservation and RET. No extra CALL
@@ -1495,16 +1544,36 @@ service_dispatch(translation_t *ctx)
 static int
 share_service_return(translation_t *ctx)
 {
+	int restore = !strcmp(ctx->statement.opcode, "call");
 	if (!ctx->target->shared_bdos || ctx->fcb_call || ctx->bdos_function <= 0 ||
-	    strcmp(ctx->statement.opcode, "jmp")) return 0;
-	unsigned char selectors[] = {ctx->bdos_values.values[0], ctx->return_selector};
-	if (!ctx->target->shared_bdos(NULL, selectors, ctx->service_return ? 2 : 1)) return 0;
+	    (!restore && strcmp(ctx->statement.opcode, "jmp"))) return 0;
+	unsigned char *selector = restore ? &ctx->psw_selector : &ctx->return_selector;
+	unsigned long first = restore ? ctx->service_psw[0] : ctx->service_return;
+	unsigned char selectors[] = {ctx->bdos_values.values[0], *selector};
+	if (!ctx->target->shared_bdos(NULL, selectors, first ? 2 : 1)) return 0;
+	const statement_t *s[6];
+	size_t line[6], pops = 0;
+	if (restore) {
+		size_t n = window(ctx, s, line, 6);
+		while (pops+1 < n && !strcmp(s[pops+1]->opcode, "pop")) ++pops;
+		if (!pops || pops+1 >= n || !byte_op(s[pops], "pop", "psw", "") ||
+		    !byte_op(s[pops+1], "ret", "", "")) return 0;
+		unsigned live = ctx->live_after[line[pops]];
+		if (!(live & flag_all) || carry_only(live)) return 0;
+		for (size_t j = 1; j <= pops; ++j) {
+			if (j < pops && equal_name(s[j]->first, "psw")) return 0;
+			size_t saved = ctx->service_psw[j];
+			if (first && (!saved || !equal_name(s[j]->first,
+			    ctx->source->records[saved-1].statement.first))) return 0;
+		}
+	}
 	/* Keep straight-line service chains intact. An extra entry before
 	 * the last service would prevent sharing an earlier segment save. */
 	for (size_t i = ctx->source_line - 1; i > 0; --i) {
 		const statement_t *here = &ctx->source->records[i].statement;
 		const statement_t *prev = &ctx->source->records[i-1].statement;
-		if (*here->label || ctx->source->bindings[i].internal || !strcmp(prev->opcode, "org")) break;
+		if (*here->label || ctx->source->bindings[i].internal ||
+		    !strcmp(prev->opcode, "org") || !strcmp(prev->opcode, "ret")) break;
 		if (!flow_transfer(prev)) continue;
 		if (!strcmp(prev->opcode, "call") && ctx->source->bindings[i-1].address == 5) {
 			note(ctx, "share-service-return", 0, 0, "keep a straight-line service chain");
@@ -1512,16 +1581,19 @@ share_service_return(translation_t *ctx)
 		}
 		break;
 	}
-	if (!ctx->service_return) {
-		ctx->service_return = ctx->source_line;
-		ctx->return_selector = selectors[0];
+	const char *label = restore ? "spw" : "svr";
+	if (!first) {
+		if (restore)
+			for (size_t j = 0; j <= pops; ++j) ctx->service_psw[j] = line[j]+1;
+		else ctx->service_return = ctx->source_line;
+		*selector = selectors[0];
 		if (*ctx->statement.label) emit(ctx->out, output_line_end, NULL, no_operand, no_operand);
-		emit(ctx->out, output_internal_definition, "svr", value(operand_immediate, ctx->source_line), no_operand);
+		emit(ctx->out, output_internal_definition, label, value(operand_immediate, ctx->source_line), no_operand);
 		return 0;
 	}
 	note(ctx, "share-service-return", 1, -1, "backend certifies a common service and return");
-	instruction(ctx->out, "jmp", operand(operand_internal_label, "svr"),
-	    value(operand_immediate, ctx->service_return));
+	instruction(ctx->out, "jmp", operand(operand_internal_label, label), value(operand_immediate, first));
+	if (restore) ctx->consumed = line[pops+1] - line[0];
 	return 1;
 }
 
@@ -1550,7 +1622,7 @@ transfer(translation_t *ctx, int tail)
 		ctx->target->exit_program(ctx->out);
 		break;
 	case 5:
-		if (tail && share_service_return(ctx)) return;
+		if (share_service_return(ctx)) return;
 		if (!ctx->bdos_values.count) {
 			if (ctx->target->native_bdos) native_fallback(ctx);
 			else {
@@ -1971,6 +2043,7 @@ org(translation_t *ctx)
 {
 	ctx->ac_return = 0;
 	ctx->service_return = 0;
+	memset(ctx->service_psw, 0, sizeof(ctx->service_psw));
 	memset(ctx->psw_return, 0, sizeof(ctx->psw_return));
 	long origin, pc = ctx->source_line <= ctx->symbols->address_count ?
 	    ctx->symbols->addresses[ctx->source_line - 1] : -1;
@@ -2177,9 +2250,14 @@ translate(translation_t *ctx)
 		}
 		ctx->statement.displacement = (signed char)offset;
 	}
+	enum z80_helper helper = ctx->z80 ? z80_helper_for(&ctx->statement) : z80_inline;
 	if (ctx->statement.zsize && !strcmp(ctx->statement.opcode, "djnz"))
 		djnz(ctx);
-	else if (ctx->z80 && z80_emit(ctx->out, &ctx->statement, ctx->source_line,
+	else if (ctx->zhelpers[helper] >= 2 && (!ctx->program->controls ||
+	    !ctx->program->controls[ctx->source_line].no_size)) {
+		z80_shared_call(ctx->out, helper, register_operand(ctx->statement.first, 1));
+		note(ctx, "z80-helper", 1, -1, "shared operation uses one extra stack word");
+	} else if (ctx->z80 && z80_emit(ctx->out, &ctx->statement, ctx->source_line,
 	    register_operand, expr(ctx, ctx->statement.first), ctx->far_read, ctx->target)) {
 		/* Native extension emitted. */
 	} else if (ctx->statement.opcode[0] != '\0') {
@@ -2246,18 +2324,24 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	}
 	view.bindings = bindings;
 	ctx->source = program = &view;
-	if (!redundant || !register_analysis(program, &live, &entry, redundant,
-	    target->controls, target->trace)) {
-		diagnose(ctx, "cannot allocate flag analysis", "");
-		goto cleanup;
-	}
 	if (!recognize_os_sets(program, recognition_value, ctx, &sets) ||
 	    !(functions = malloc((program->count ? program->count : 1) * sizeof(*functions)))) {
 		diagnose(ctx, "cannot allocate OS annotations", "");
 		goto cleanup;
 	}
-	for (i = 0; i < program->count; ++i)
+	if (!backend->native_bdos) guard_saved_selectors(program, sets);
+	for (i = 0; i < program->count; ++i) {
 		functions[i] = sets[i].count == 1 && !sets[i].guarded ? sets[i].values[0] : -1;
+		source_binding_t *b = &bindings[i];
+		if (!b->problem && b->target < 0 && flow_transfer(&program->records[i].statement))
+			b->ignores_flags = b->address == 0 || (b->address == 5 && functions[i] > 0 &&
+			    backend->shared_bdos && backend->shared_bdos(NULL, sets[i].values, 1));
+	}
+	if (!redundant || !register_analysis(program, &live, &entry, redundant,
+	    target->controls, target->trace)) {
+		diagnose(ctx, "cannot allocate flag analysis", "");
+		goto cleanup;
+	}
 	if (backend->far_result && !flow_far_reads(program, functions, backend->far_result, &far_reads)) {
 		diagnose(ctx, "cannot allocate far pointer analysis", "");
 		goto cleanup;
@@ -2278,6 +2362,16 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	ctx->redundant = redundant;
 	emit(ctx->out, output_header, backend->name, no_operand, no_operand);
 	if (ctx->z80 && !target->compact) z80_storage(ctx->out, 0);
+	if (ctx->z80 && target->opt_size && !target->compact) {
+		for (i = 0; i < program->count; ++i) {
+			const source_record_t *r = &program->records[i];
+			if (!strcmp(r->statement.opcode, "end")) break;
+			enum z80_helper helper = z80_helper_for(&r->statement);
+			if (helper && (!target->controls || !target->controls[r->line].no_size))
+				++ctx->zhelpers[helper];
+		}
+		z80_helpers(ctx->out, ctx->zhelpers);
+	}
 	ctx->service = backend->bdos;
 	if (fcbs.slots) backend->prepare_sequential(ctx->out, fcbs.slots);
 	if (backend->prepare) {
@@ -2348,6 +2442,8 @@ translate_program(const source_program_t *program, const symbol_table_t *symbols
 	}
 	if (!ctx->errors && !target->failed && target->compact &&
 	    !compact_fits(program, symbols, target, &regions, backend->compact_limit, diagnostics))
+		++ctx->errors;
+	if (!ctx->errors && !target->failed && !target->compact && !flat_fits(symbols, target, diagnostics))
 		++ctx->errors;
 cleanup:
 	regions_destroy(&regions);

@@ -64,3 +64,38 @@ with tempfile.TemporaryDirectory() as directory:
         (work / 'keep.asm').write_text('preserve')
         result = subprocess.run([str(exe), '--target=msdos', str(work / 'bad.80'), str(work / 'keep.asm')], capture_output=True)
         assert result.returncode and (work / 'keep.asm').read_text() == 'preserve', result.stderr
+
+    loop = ''' org 100h
+ mvi a,2
+ sta route
+ lda route
+ mov c,a
+ mvi e,'X'
+again: push b
+ push d
+ call 5
+ pop d
+ pop b
+ call count
+ ani 1
+ jnz again
+ jmp 0
+count: lda visits
+ inr a
+ sta visits
+ ret
+route: ds 1
+visits: db 0
+ end
+'''
+    _, build, execute = runner(work,'msdos')
+    build('saved',loop,'nasm')
+    assert execute('saved').strip() == b'XX'
+    build('guard',loop.replace(' lda route',' lxi h,route\n mvi m,9\n lda route'),'nasm')
+    assert not execute('guard').strip()
+    for bad in (loop.replace('pop d','pop h'), loop.replace('inr a','inr c'),
+                loop.replace('mvi a,2','jz again\n mvi a,2')):
+        (work/'bad.80').write_text(bad)
+        result = subprocess.run([str(exe),'--target=msdos',str(work/'bad.80'),
+                                 str(work/'keep.asm')],capture_output=True)
+        assert result.returncode and b'statically proven' in result.stderr, result.stderr

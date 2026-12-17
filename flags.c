@@ -168,6 +168,14 @@ call_summaries(const source_program_t *source, const flow_graph_t *graph,
 				    policy == return_unused ? live_all & ~flag_all : live_all, 0, 0};
 			}
 			else if (node->kind == flow_branch && node->target >= 0) value = summary[node->target];
+			else if (source->bindings && source->bindings[i].ignores_flags &&
+			    source->bindings[i].address == 0)
+				value = (call_summary_t){1, 0, 0, 0, 0};
+			else if (node->kind == flow_call && node->next >= 0 &&
+			    source->bindings && source->bindings[i].ignores_flags) {
+				value = summary[node->next];
+				value.read |= live_all & ~flag_all;
+			}
 			else if (node->kind == flow_next && node->next >= 0) {
 				value = summary[node->next];
 				/* Work backwards. A POP needs a saved word, and a PUSH
@@ -361,9 +369,14 @@ copy_plan(const source_program_t *source, const flow_graph_t *graph, effects_t *
 					unsigned dst = byte_mask(s->first), src = byte_mask(s->second);
 					if (dst && dst != src) {
 						forget(&out, dst);
+						/* Join the entire equality class of the copied
+						 * byte. A memory source carries no equality. */
+						unsigned peers = src / reg_a;
+						for (int j = 0; j < 7; ++j)
+							if (src == ((unsigned)reg_a << j)) peers |= out.row[j];
 						for (int j = 0; j < 7; ++j) {
-							if (dst == ((unsigned)reg_a << j)) out.row[j] |= src / reg_a;
-							if (src == ((unsigned)reg_a << j)) out.row[j] |= dst / reg_a;
+							if (dst == ((unsigned)reg_a << j)) out.row[j] = peers;
+							if (peers & (1u << j)) out.row[j] |= dst / reg_a;
 						}
 					}
 				} else forget(&out, steps[i].use | steps[i].kill);
@@ -451,8 +464,10 @@ register_analysis(const source_program_t *source, unsigned short **after,
 			const flow_node_t *node = &graph.nodes[i];
 			unsigned short live = node->next >= 0 ? before[node->next] : live_all;
 			int is_branch = node->kind == flow_branch;
+			const source_binding_t *b = source->bindings ? &source->bindings[i] : NULL;
 			if (is_branch) {
 				unsigned short taken = node->target >= 0 ? before[node->target] : live_all;
+				if (b && b->ignores_flags && !b->address) taken = 0;
 				live = !strcmp(op, "jmp") ? taken : live | taken;
 			}
 			if (node->kind == flow_return) {
@@ -469,6 +484,9 @@ register_analysis(const source_program_t *source, unsigned short **after,
 				 * the shared-entry plan with conservative return requirements.
 				 * Conditional calls also account for their skipped path. */
 				unsigned short entry = node->target >= 0 ? before[node->target] : live_all;
+				/* Ordinary services can pass flags on to the caller. */
+				if (b && b->ignores_flags)
+					entry = b->address ? (live_all & ~flag_all) | (live & flag_all) : 0;
 				if (node->target >= 0 && balanced(summary[node->target]))
 					entry = summary[node->target].read | (live & summary[node->target].pass);
 				live = !strcmp(op, "call") ? entry : live | entry;

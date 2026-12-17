@@ -34,15 +34,15 @@ References
 | 24 | Login vector | Implemented; native BX maps to source HL; low/high bitmap execution checks | Port drive enumeration explicitly |
 | 25 | Current drive | Implemented | Implemented via AH=19h |
 | 26 | Set DMA address | Implemented for the current DMA segment | Implemented via AH=1Ah (DTA) |
-| 27, 31 | Allocation map, disk parameter block | Native ES:BX with automatic ES selection for proven indirect reads | Port allocation and geometry consumers to the FAT interface |
+| 27, 31 | Allocation map, disk parameter block | Native ES:BX with automatic ES selection for proven indirect reads | [Optional DOS 1.x FAT12 adapter](#dos-fat12) for read-only allocation bits and BSH, BLM, DSM |
 | 28, 29 | Write-protect drive, read-only vector | Native lowering; zero bitmap executed; stateful protection execution unverified | Port write-protection policy explicitly |
 | 30 | Set file attributes | Native lowering; read-only set/clear and missing file tested; system/archive execution unverified | Port attribute operations explicitly |
-| 32 | Get/set user area | Native lowering and assembly tested; user-state execution unverified | Port user-area naming or directory policy explicitly |
+| 32 | Get/set user area | Native lowering and assembly tested; user-state execution unverified | E=FFh queries user 0 in A and L. E=0 selects it. Other requests print an error and terminate before another file access. |
 | 33, 36 | Random read, set random record | Implemented; position and EOF tested | Audited private or first-default FCB; bookmarks, extent crossing, repeat reads, partial-record padding and EOF tested; sequential continuation execution unverified |
 | 34, 35 | Random write, file size | Implemented; extent crossing and size tested | Audited private or first-default FCB; random overwrite and rounded 24-bit size tested; allocation-error execution unverified |
 | 37 | Reset selected drives | Native bitmap reset; all emitters assemble; state execution unverified | Port selected-drive reset behavior explicitly |
 | 38, 39 | Reserved in CP/M 2.2 | Reserved | Reserved source calls |
-| 40 | Random write with zero fill | Native lowering and emission tested; execution blocked by installed emulator | Port zero filling explicitly. DOS AH=28h is block write |
+| 40 | Random write with zero fill | Native lowering and emission tested; execution blocked by installed emulator | Audited private or first-default FCB. Writes zero records between rounded EOF and the requested record, then writes the caller's DMA. |
 
 ## Native contracts and limits
 
@@ -66,10 +66,21 @@ The first default FCB uses native PSP storage. Mixing it with private FCBs
 and accessing incompatible fields remain unsupported. Computed addresses
 refer to native memory.
 
+Direct STA, SHLD and Z80 pair stores wholly inside R0..R2 are allowed for the
+first default FCB and named private FCBs of at least 36 bytes. Function
+40 accepts records 0 through 65535 and returns 6 for larger numbers.
+It uses DOS random writes with a private 128-byte zero buffer and restores
+the original record and DMA before returning or writing the caller's data.
+A failed write can leave a partly filled gap. Disk-full behavior and
+physical allocation were not tested. See [the file tests](tests/dosmore.py).
+
 `--dos-sequential` keeps a separate 36-byte DOS FCB for each private CP/M
 object. Use this mode only after reviewing the source. It checks each file
 service and DE definition and requires a dedicated, unaliased DS reservation
-of at least 33 bytes. It leaves the source layout intact. The combined
+of at least 33 bytes or a contiguous initialized DB run of the same minimum
+size. A new label or a different directive ends a DB run. Function 35
+requires 36 bytes. The default DOS path still requires DS for private FCBs.
+Separate slots leave the source layout intact. The combined
 limit is 255 native slots, including one scratch slot for size queries.
 
 - Open and create clear S2 in the caller's FCB, import the drive and name,
@@ -86,8 +97,7 @@ The source must manage valid DMA buffers, open/close order and matching
 names. Copying an open FCB does not duplicate its native state. RC and
 allocation entries are not maintained. This mode does not audit arbitrary
 subroutine accesses or prove dynamic DMA bounds. WASH15 exercises these
-contracts in `tests/washfile.py`. DISK7 still needs a port for its disk
-structures, user areas, free space and one dynamic selector.
+contracts in `tests/washfile.py`. See the [DOS DISK7 example](#dos-disk7-example).
 
 DOS search uses a private FCB and DTA. Function 26 updates the saved DMA
 offset and 13 restores 0080h and cancels the search. Only slot zero is written
@@ -108,10 +118,67 @@ usual service-specific lowering.
 
 Dedicated memory selector candidates are runtime-guarded, not alias proofs.
 An unmatched CP/M-86 selector passes through; DOS terminates. Known services
-retain their adaptations. Function 46 is outside the CP/M 2.2 entry set.
+retain their adaptations. DOS also recognizes bounded loops that save BC
+around CALL 5 and restore it before repeating, including simple counter
+updates. This recovery applies only to guarded memory selectors.
+
+### Free space extension
+
+[BDOS 46](https://seasip.info/Cpm/bdos.html) is outside the 39 CP/M 2.2
+entries. CP/M-86 passes the native call through. On DOS the translation
+checks the [version](https://fd.lod.bz/rbil/interrup/dos_kernel/2130.html),
+maps E=0..15 to A..P, obtains [free clusters and geometry](https://fd.lod.bz/rbil/interrup/dos_kernel/2136.html)
+and writes the count of free 128-byte records to the [current DTA](https://fd.lod.bz/rbil/interrup/dos_kernel/212f.html)
+as three little-endian bytes. Success sets A and L to zero. DOS 1,
+invalid drives, unsupported geometry and counts above FFFFFFh return
+A=L=FFh and B=H=1 with the DMA unchanged. The error is generic.
+Programs must check the result before reading the count.
 
 Strict state tests require a capable runner: CPM_IOBYTE=1, CPM_PROT=1,
 CPM_USER=1, CPM_RESET=1 and CPM_ZFILL=1. Default assembly-only checks are not
 runtime passes. Auxiliary/list devices, system/archive attributes, media,
 disk-full and device errors remain unverified. Native entry closure does not
 mean complete automatic CP/M-80 semantics. See [status](status.md).
+
+## DOS FAT12
+
+`--dos-fat12` enables a limited adapter for BDOS 27 and 31 on DOS 1.x.
+Without it these functions still require a port. Review every consumer
+before enabling the option. Each call refreshes a snapshot of the current
+drive using [INT 21h AH=1Bh](https://fd.lod.bz/rbil/interrup/dos_kernel/211b.html).
+
+| Function | Read-only result at the address returned in HL |
+| --- | --- |
+| 27 | One bit per cluster starting at cluster 2, high bit first. Any nonzero FAT entry counts as allocated, including bad clusters. |
+| 31 | Block shift (BSH at +2), record mask (BLM at +3) and last block number (DSM at +5, two bytes). Other fields are unsupported. |
+
+Supported media have 512-byte sectors, 2, 4, 8, 16 or 32 sectors per
+cluster and 1 to 4,084 clusters. DOS 2+ and rejected geometry or FAT
+headers cause the program to print `DOS FAT12 unavailable` and exit.
+No writes to the FAT or handling of CP/M directory allocation are provided.
+
+[Tests](tests/fat12.py) substitute controlled FAT data for the DOS query
+in four accepted and five rejected cases. All four assemblers passed the
+DOS 3.3 rejection test. The DOS 1 emulator supplied no usable FAT pointer.
+Physical media and a live DOS 1.x FAT remain unverified.
+
+## DOS DISK7 example
+
+The original source assembles with NASM after translation with
+`--dialect=mac --dos-sequential --dos-fat12`. Its CP/M memory assumptions
+and behavior on live media remain unverified. For the tested DOS scenarios
+use the separate source port below.
+
+[The port](tests/diskdos.py) emits a separate MAC source file. The original
+[DISK7](examples/disk7.mac) and the translation rules remain independent.
+The port rejects nonzero user areas, dispatches tab output to console or
+printer, reserves space for 256 directory entries and uses a 4 KiB copy
+buffer. It initializes CRC and buffer capacity even for a single file.
+Lengths round to logical KiB. No CP/M allocation vector or disk parameter
+block is synthesized. The original tab loop now translates unchanged.
+Free space displays in KiB or, above 65535 KiB, whole MiB. On DOS 1 or
+a failed query the port explicitly reports that free space is unavailable.
+
+[Tests](tests/dosdisk.py) exercise exit, browsing, length, tabbed text, DOS 3.3 free space, user
+rejection and two cross-drive copies per assembler. Other interactive
+commands and physical printers remain unverified.
